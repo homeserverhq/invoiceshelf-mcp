@@ -9,7 +9,10 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from toon_mcp import json_to_toon
 
-from .client import InvoiceShelfClient
+from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware, MiddlewareContext
+
+from .client import InvoiceShelfClient, current_company
 
 _current_user_token: ContextVar[Optional[str]] = ContextVar("current_user_token", default=None)
 
@@ -28,6 +31,72 @@ class AuthMiddleware:
 
 
 mcp = FastMCP("InvoiceShelf-mcp-server")
+
+
+# =============================================================================
+# Company scope
+# =============================================================================
+# InvoiceShelf is multi-company: every API call is scoped by a `company` header
+# and silently falls back to the user's first company when it is missing. Each
+# tool therefore takes a `company_id` argument, required for tools that write.
+
+WRITE_PREFIXES = (
+    "create_", "update_", "delete_", "send_", "clone_",
+    "change_", "convert_", "duplicate_",
+)
+COMPANY_FREE_TOOLS = {"list_all_companies", "check_server_status"}
+DEFAULT_COMPANY_ID = os.getenv("INVOICESHELF_DEFAULT_COMPANY_ID") or None
+
+
+def _is_write_tool(name: str) -> bool:
+    return name.startswith(WRITE_PREFIXES)
+
+
+class CompanyScopeMiddleware(Middleware):
+    async def on_list_tools(self, context: MiddlewareContext, call_next):
+        tools = await call_next(context)
+        scoped = []
+        for tool in tools:
+            if tool.name in COMPANY_FREE_TOOLS:
+                scoped.append(tool)
+                continue
+            params = dict(tool.parameters or {})
+            props = dict(params.get("properties") or {})
+            write = _is_write_tool(tool.name)
+            props["company_id"] = {
+                "type": "integer",
+                "description": (
+                    "ID of the InvoiceShelf company to act on (see list_all_companies). "
+                    + ("Required: invoices, customers and numbering are separate per company."
+                       if write else
+                       "Optional for reads; defaults to the user's first company.")
+                ),
+            }
+            params["properties"] = props
+            if write:
+                params["required"] = sorted(set(params.get("required") or []) | {"company_id"})
+            scoped.append(tool.model_copy(update={"parameters": params}))
+        return scoped
+
+    async def on_call_tool(self, context: MiddlewareContext, call_next):
+        args = dict(context.message.arguments or {})
+        company = args.pop("company_id", None)
+        if company is None and context.message.name not in COMPANY_FREE_TOOLS:
+            company = DEFAULT_COMPANY_ID
+            if company is None and _is_write_tool(context.message.name):
+                raise ToolError(
+                    "company_id is required for this tool: call list_all_companies "
+                    "and pass the ID of the company to act on."
+                )
+        context.message.arguments = args
+        token = current_company.set(int(company) if company is not None else None)
+        try:
+            return await call_next(context)
+        finally:
+            current_company.reset(token)
+
+
+mcp.add_middleware(CompanyScopeMiddleware())
 
 _client: Optional[InvoiceShelfClient] = None
 

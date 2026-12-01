@@ -34,6 +34,7 @@ and relationship management.
 | `ALLOW_ALL_AGGREGATE` | No | When `true`, aggregate listing tools honor the `include_all_fields` parameter. When `false` (default), the parameter is silently forced to `False` for aggregate list operations. |
 | `IS_STATEFUL` | No | When `true`, uses stateful Streamable HTTP with session tracking. When `false` (default), uses stateless mode. |
 | `INVOICESHELF_PUBLIC_URL` | No | Public-facing URL to replace internal Docker URLs in responses. Defaults to `INVOICESHELF_BASE_URL` if not set. |
+| `INVOICESHELF_DEFAULT_COMPANY_ID` | No | Company used when a tool call omits `company_id`, for read and write tools alike. When unset, write tools require `company_id` and read tools fall back to the user's first company. |
 
 ## 📦 Installation & Local Development
 
@@ -68,6 +69,14 @@ The MCP server serves at `http://invoiceshelf-mcp:80/mcp`
 
 ## ⚠️ Important Notes
 
+- **🏢 `company_id`** — InvoiceShelf scopes every API call to one company
+  through a `company` header, and silently uses the user's first company
+  when the header is missing. Every tool except `list_all_companies` and
+  `check_server_status` therefore takes a `company_id` argument, forwarded
+  as that header. It is required for tools that write (`create_*`,
+  `update_*`, `delete_*`, `send_*`, `clone_*`, `change_*`, `convert_*`,
+  `duplicate_*`) unless `INVOICESHELF_DEFAULT_COMPANY_ID` is set, and
+  optional for reads.
 - **📋 `include_all_fields`** — The `include_all_fields` parameter (available
   on all `get_*` and `list_*` tools) controls whether all available fields
   are included in responses. Defaults to `False` for performance; set to

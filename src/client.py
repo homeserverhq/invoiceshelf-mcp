@@ -6,6 +6,10 @@ from typing import Any, Optional
 from urllib.parse import urlsplit
 
 import httpx
+from contextvars import ContextVar
+
+# Company scope of the current MCP call (InvoiceShelf `company` header).
+current_company: ContextVar[Optional[int]] = ContextVar("current_company", default=None)
 
 
 COMMON_FIELDS: dict[str, set[str]] = {
@@ -177,6 +181,9 @@ class InvoiceShelfClient:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        company = current_company.get()
+        if company is not None:
+            headers["company"] = str(company)
         return headers
 
     async def request(self, method: str, path: str, api_key: Optional[str] = None, keep_roles: bool = False, convert_money: bool = True, **kwargs: Any) -> Any:
