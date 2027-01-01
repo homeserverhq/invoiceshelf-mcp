@@ -1280,10 +1280,6 @@ async def update_expense(id: int, expense_date: str = None, expense_category_id:
     for k, v in [("expense_date", expense_date), ("expense_category_id", expense_category_id), ("amount", amount), ("currency_id", currency_id), ("expense_number", expense_number), ("payment_method_id", payment_method_id), ("customer_id", customer_id), ("notes", notes), ("exchange_rate", exchange_rate)]:
         if v is not None:
             payload[k] = v
-    if "currency_id" not in payload:
-        payload["currency_id"] = await get_client().resolve_company_currency_id(get_user_token())
-    if "exchange_rate" not in payload:
-        payload["exchange_rate"] = "1"
     return await get_client().update_expense(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(

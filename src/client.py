@@ -556,7 +556,14 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "expense")
 
     async def update_expense(self, expense_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/expenses/{expense_id}", api_key, json=await self._normalize_payload(payload, api_key))
+        path = f"{PREFIX}/expenses/{expense_id}"
+        original = (await self.request("GET", path, api_key, convert_money=False))["data"]
+        if int(payload.get("currency_id", original["currency_id"])) != int(original["currency_id"]):
+            if not {"amount", "exchange_rate"} <= payload.keys():
+                raise ValueError("Currency change requires amount and exchange rate")
+        patch = await self._normalize_payload({"currency_id": original["currency_id"], **payload}, api_key)
+        values = {k: original[k] for k in ("expense_date", "expense_category_id", "amount", "exchange_rate")}
+        data = await self.put(path, api_key, json={**values, **patch})
         return self._apply(data, api_key, include_all_fields, "expense")
 
     async def delete_expenses(self, ids: list[int], api_key: Optional[str] = None) -> Any:
