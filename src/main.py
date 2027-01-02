@@ -225,24 +225,26 @@ async def get_bootstrap(ctx: Context = None) -> dict[str, Any]:
 @mcp.tool(
     tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Search Customers And Users", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
-async def search_customers_and_users(search: str = "", ctx: Context = None) -> dict[str, Any]:
+async def search_customers_and_users(search: str = "", include_all_fields: bool = False, ctx: Context = None) -> dict[str, Any]:
     """Search customers and users.
 
     Args:
         search: Search keyword to match against customer and user names (e.g. acme).
+        include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    return await get_client().search_customers_and_users(get_user_token(), search=search)
+    return await get_client().search_customers_and_users(get_user_token(), search=search, include_all_fields=include_all_fields)
 
 @mcp.tool(
     tags={"advanced", "invoiceshelf"}, annotations=ToolAnnotations(title="Search Users", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
-async def search_users(email: str = "", ctx: Context = None) -> dict[str, Any]:
+async def search_users(email: str = "", include_all_fields: bool = False, ctx: Context = None) -> dict[str, Any]:
     """Search users by email.
 
     Args:
         email: Email address to search for (e.g. jane@example.com).
+        include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    return await get_client().search_users(get_user_token(), email=email)
+    return await get_client().search_users(get_user_token(), email=email, include_all_fields=include_all_fields)
 
 @mcp.tool(
     tags={"basic", "invoiceshelf"}, annotations=ToolAnnotations(title="List All Currencies", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -340,27 +342,36 @@ async def get_number_placeholders(format: str = "", ctx: Context = None) -> dict
 @mcp.tool(
     tags={"basic", "invoiceshelf"}, annotations=ToolAnnotations(title="Get Current Company", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
-async def get_current_company(ctx: Context = None) -> dict[str, Any]:
-    """Get current company information."""
-    return await get_client().get_current_company(get_user_token())
+async def get_current_company(include_all_fields: bool = False, ctx: Context = None) -> dict[str, Any]:
+    """Get current company information.
+
+    Args:
+        include_all_fields: Default False (common fields only). Set True for all fields.
+    """
+    return await get_client().get_current_company(get_user_token(), include_all_fields=include_all_fields)
 
 @mcp.tool(
     tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Get Company Roles By Id", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
-async def get_company_roles_by_id(company_id: int, ctx: Context = None) -> dict[str, Any]:
+async def get_company_roles_by_id(company_id: int, include_all_fields: bool = False, ctx: Context = None) -> dict[str, Any]:
     """Get the roles for a company.
 
     Args:
         company_id: The unique ID of the company.
+        include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    return await get_client().get_company_roles_by_id(company_id, get_user_token())
+    return await get_client().get_company_roles_by_id(company_id, get_user_token(), include_all_fields=include_all_fields)
 
 @mcp.tool(
     tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Get Current User Roles", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
-async def get_current_user_roles(ctx: Context = None) -> dict[str, Any]:
-    """Get the roles assigned to the current user."""
-    return await get_client().get_current_user_roles(get_user_token())
+async def get_current_user_roles(include_all_fields: bool = False, ctx: Context = None) -> dict[str, Any]:
+    """Get the roles assigned to the current user.
+
+    Args:
+        include_all_fields: Default False (common fields only). Set True for all fields.
+    """
+    return await get_client().get_current_user_roles(get_user_token(), include_all_fields=include_all_fields)
 
 @mcp.tool(
     tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="List All Companies", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
@@ -393,7 +404,7 @@ async def get_recurring_invoice_frequency(frequency: str, starts_at: str, ctx: C
 
     Args:
         frequency: Cron expression for the schedule (e.g. 0 0 1 * * = monthly).
-        starts_at: ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD, e.g. 2026-06-22).
+        starts_at: ISO 8601 format (2026-06-22T15:00:00-04:00). Start datetime for the recurrence calculation; normalized to UTC.
     """
     return await get_client().get_recurring_invoice_frequency(get_user_token(), frequency=frequency, starts_at=starts_at)
 
@@ -403,6 +414,8 @@ async def get_recurring_invoice_frequency(frequency: str, starts_at: str, ctx: C
 async def get_exchange_rate(currency_id: int = None, ctx: Context = None) -> dict[str, Any]:
     """Get exchange rate for a currency.
 
+    May call the configured external exchange-rate provider.
+
     Args:
         currency_id: ID of the currency (defaults to company currency if omitted).
     """
@@ -410,7 +423,7 @@ async def get_exchange_rate(currency_id: int = None, ctx: Context = None) -> dic
     return await get_client().get_exchange_rate(currency_id, get_user_token())
 
 @mcp.tool(
-    tags={"advanced", "invoiceshelf"}, annotations=ToolAnnotations(title="Get Active Exchange Rate Provider", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+    tags={"advanced", "invoiceshelf"}, annotations=ToolAnnotations(title="Get Active Exchange Rate Provider", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
 async def get_active_exchange_rate_provider(currency_id: int = None, ctx: Context = None) -> dict[str, Any]:
     """Get active exchange rate provider for a currency.
@@ -422,7 +435,7 @@ async def get_active_exchange_rate_provider(currency_id: int = None, ctx: Contex
     return await get_client().get_active_exchange_rate_provider(currency_id, get_user_token())
 
 @mcp.tool(
-    tags={"advanced", "invoiceshelf"}, annotations=ToolAnnotations(title="List Used Currencies For Exchange", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+    tags={"advanced", "invoiceshelf"}, annotations=ToolAnnotations(title="List Used Currencies For Exchange", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
 async def list_used_currencies_for_exchange(include_all_fields: bool = False, provider_id: str = "", ctx: Context = None) -> dict[str, Any]:
     """List currencies used for exchange rate lookups.
@@ -438,6 +451,8 @@ async def list_used_currencies_for_exchange(include_all_fields: bool = False, pr
 )
 async def list_supported_currencies(driver: str, key: str, include_all_fields: bool = False, ctx: Context = None) -> dict[str, Any]:
     """List supported currencies for an exchange rate driver.
+
+    Queries the external exchange-rate provider's supported-currency endpoint.
 
     Args:
         driver: Exchange rate driver: currency_freak, currency_layer, open_exchange_rate, or currency_converter.
@@ -459,8 +474,8 @@ async def list_all_customers(include_all_fields: bool = False, page: int = 0, pa
 
     Args:
         include_all_fields: Default False (common fields only). Set True for all fields.
-        page: Page number, 0 uses the server default.
-        page_size: Records per page, 0 returns all (Default: 10).
+        page: Page number, >= 0; 0 uses the server default.
+        page_size: Records per page, 0 returns all, 1-500 (Default: 10).
     """
     data = await get_client().list_all_customers(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False, page=page, page_size=page_size)
     return {"items": json_to_toon(data)}
@@ -480,13 +495,14 @@ async def get_customer_by_id(id: int, include_all_fields: bool = False, ctx: Con
 @mcp.tool(
     tags={"basic", "invoiceshelf"}, annotations=ToolAnnotations(title="Get Customer Roles By Id", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
-async def get_customer_roles_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
+async def get_customer_roles_by_id(id: int, include_all_fields: bool = False, ctx: Context = None) -> dict[str, Any]:
     """Get the roles assigned to a customer.
 
     Args:
         id: The unique ID of the customer.
+        include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    return await get_client().get_customer_roles_by_id(id, get_user_token())
+    return await get_client().get_customer_roles_by_id(id, get_user_token(), include_all_fields=include_all_fields)
 
 @mcp.tool(
     tags={"basic", "invoiceshelf"}, annotations=ToolAnnotations(title="Create Customer", readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
@@ -506,8 +522,26 @@ async def create_customer(name: str, email: str, password: str = "", phone: str 
         tax_id: Tax ID or VAT number.
         enable_portal: Enable customer portal access.
         currency_id: Currency ID (defaults to company currency if omitted).
-        billing: CustomerAddress object for the billing address.
-        shipping: CustomerAddress object for the shipping address.
+        billing: CustomerAddress object for the billing address. For example: {"name": "Billing", "address_street_1": "1 Main St", "address_street_2": "Suite 2", "city": "Springfield", "state": "IL", "country_id": "840", "zip": "62701", "phone": "555-0100", "fax": "555-0101"} Each object has:
+            - name (str): Address label/recipient name
+            - address_street_1 (str): Street address line 1
+            - address_street_2 (str): Street address line 2
+            - city (str): City
+            - state (str): State or province
+            - country_id (str): Country ID (e.g. 840)
+            - zip (str): ZIP or postal code
+            - phone (str): Phone number
+            - fax (str): Fax number
+        shipping: CustomerAddress object for the shipping address. For example: {"name": "Billing", "address_street_1": "1 Main St", "address_street_2": "Suite 2", "city": "Springfield", "state": "IL", "country_id": "840", "zip": "62701", "phone": "555-0100", "fax": "555-0101"} Each object has:
+            - name (str): Address label/recipient name
+            - address_street_1 (str): Street address line 1
+            - address_street_2 (str): Street address line 2
+            - city (str): City
+            - state (str): State or province
+            - country_id (str): Country ID (e.g. 840)
+            - zip (str): ZIP or postal code
+            - phone (str): Phone number
+            - fax (str): Fax number
     """
     currency_id = await get_client().resolve_company_currency_id(get_user_token(), currency_id)
     payload = {"name": name, "email": email}
@@ -541,8 +575,26 @@ async def update_customer(id: int, name: str = None, email: str = None, password
         tax_id: Updated tax ID or VAT number.
         enable_portal: Enable or disable customer portal access.
         currency_id: Updated currency ID.
-        billing: Updated billing address (CustomerAddress).
-        shipping: Updated shipping address (CustomerAddress).
+        billing: Updated billing address (CustomerAddress). For example: {"name": "Billing", "address_street_1": "1 Main St", "address_street_2": "Suite 2", "city": "Springfield", "state": "IL", "country_id": "840", "zip": "62701", "phone": "555-0100", "fax": "555-0101"} Each object has:
+            - name (str): Address label/recipient name
+            - address_street_1 (str): Street address line 1
+            - address_street_2 (str): Street address line 2
+            - city (str): City
+            - state (str): State or province
+            - country_id (str): Country ID (e.g. 840)
+            - zip (str): ZIP or postal code
+            - phone (str): Phone number
+            - fax (str): Fax number
+        shipping: Updated shipping address (CustomerAddress). For example: {"name": "Billing", "address_street_1": "1 Main St", "address_street_2": "Suite 2", "city": "Springfield", "state": "IL", "country_id": "840", "zip": "62701", "phone": "555-0100", "fax": "555-0101"} Each object has:
+            - name (str): Address label/recipient name
+            - address_street_1 (str): Street address line 1
+            - address_street_2 (str): Street address line 2
+            - city (str): City
+            - state (str): State or province
+            - country_id (str): Country ID (e.g. 840)
+            - zip (str): ZIP or postal code
+            - phone (str): Phone number
+            - fax (str): Fax number
     """
     payload = {"id": id}
     for k, v in [("name", name), ("email", email), ("password", password), ("phone", phone), ("company_name", company_name), ("contact_name", contact_name), ("website", website), ("prefix", prefix), ("tax_id", tax_id), ("currency_id", currency_id)]:
@@ -554,10 +606,16 @@ async def update_customer(id: int, name: str = None, email: str = None, password
         payload["billing"] = billing.model_dump(exclude_unset=True, exclude_none=True)
     if shipping:
         payload["shipping"] = shipping.model_dump(exclude_unset=True, exclude_none=True)
+    if "name" not in payload:
+        current = await get_client().get_customer_by_id(id, get_user_token(), include_all_fields=True)
+        if isinstance(current, dict):
+            for k in ("name", "email", "currency_id"):
+                if k not in payload and current.get(k) is not None:
+                    payload[k] = current[k]
     return await get_client().update_customer(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Customers By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Customers By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_customers_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete a customer by ID.
@@ -571,14 +629,15 @@ async def delete_customers_by_id(id: int, ctx: Context = None) -> dict[str, Any]
 @mcp.tool(
     tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Get Customer Stats", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
-async def get_customer_stats(id: int, previous_year: bool = False, ctx: Context = None) -> dict[str, Any]:
+async def get_customer_stats(id: int, previous_year: bool = False, include_all_fields: bool = False, ctx: Context = None) -> dict[str, Any]:
     """Get customer statistics.
 
     Args:
         id: The unique ID of the customer.
         previous_year: Compare with previous year data.
+        include_all_fields: Default False (common fields only). Set True for all fields.
     """
-    return await get_client().get_customer_stats(id, get_user_token(), previous_year=previous_year)
+    return await get_client().get_customer_stats(id, get_user_token(), previous_year=previous_year, include_all_fields=include_all_fields)
 
 # =============================================================================
 # Items (5 tools)
@@ -592,8 +651,8 @@ async def list_all_items(include_all_fields: bool = False, page: int = 0, page_s
 
     Args:
         include_all_fields: Default False (common fields only). Set True for all fields.
-        page: Page number, 0 uses the server default.
-        page_size: Records per page, 0 returns all (Default: 10).
+        page: Page number, >= 0; 0 uses the server default.
+        page_size: Records per page, 0 returns all, 1-500 (Default: 10).
     """
     data = await get_client().list_all_items(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False, page=page, page_size=page_size)
     return {"items": json_to_toon(data)}
@@ -646,10 +705,16 @@ async def update_item(id: int, name: str = None, price: float = None, unit_id: s
     for k, v in [("name", name), ("price", price), ("unit_id", unit_id), ("description", description)]:
         if v is not None:
             payload[k] = v
+    if "name" not in payload or "price" not in payload:
+        current = await get_client().get_item_by_id(id, get_user_token(), include_all_fields=True)
+        if isinstance(current, dict):
+            for k in ("name", "price", "unit_id", "description"):
+                if k not in payload and current.get(k) is not None:
+                    payload[k] = current[k]
     return await get_client().update_item(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Items By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Items By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_items_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete an item by ID.
@@ -712,7 +777,7 @@ async def update_unit(id: int, name: str, ctx: Context = None) -> dict[str, Any]
     return await get_client().update_unit(id, {"name": name}, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Unit By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Unit By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_unit_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete a unit by ID.
@@ -735,8 +800,8 @@ async def list_all_invoices(include_all_fields: bool = False, page: int = 0, pag
 
     Args:
         include_all_fields: Default False (common fields only). Set True for all fields.
-        page: Page number, 0 uses the server default.
-        page_size: Records per page, 0 returns all (Default: 10).
+        page: Page number, >= 0; 0 uses the server default.
+        page_size: Records per page, 0 returns all, 1-500 (Default: 10).
     """
     data = await get_client().list_all_invoices(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False, page=page, page_size=page_size)
     return {"items": json_to_toon(data)}
@@ -762,10 +827,14 @@ async def create_invoice(customer_id: int, invoice_number: str, invoice_date: st
     Args:
         customer_id: ID of the customer.
         invoice_number: Unique invoice number (e.g. INV-0001).
-        invoice_date: Invoice date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD, e.g. 2026-06-22).
+        invoice_date: ISO 8601 format (2026-06-22T15:00:00-04:00). Invoice datetime; normalized to UTC.
         template_name: Invoice template: invoice1, invoice2, or invoice3.
-        items: List of line items, e.g. [{"name": "Consulting", "quantity": 1, "price": 100.00}].
-        due_date: Due date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD).
+        items: List of line items. For example: [{"name": "Consulting services", "quantity": 2.5, "price": 100.0, "description": "Advisory"}] Each object has:
+            - name (str): Line item name (e.g. Consulting services)
+            - quantity (float): Quantity, must be > 0 (e.g. 2.5)
+            - price (float): Unit price in the document currency, >= 0 (e.g. 100.00)
+            - description (str): Line item description
+        due_date: ISO 8601 date format (2026-06-22). Due date.
         discount: Discount amount, >= 0.
         discount_val: Discount value (percentage points for a percentage discount), >= 0.
         sub_total: Sub total before tax, >= 0; recomputed server-side.
@@ -773,8 +842,14 @@ async def create_invoice(customer_id: int, invoice_number: str, invoice_date: st
         tax: Tax amount, >= 0; recomputed server-side.
         exchange_rate: Exchange rate as a numeric string (e.g. 1.0) (Default: 1).
         notes: Invoice notes.
-        taxes: List of taxes, e.g. [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.00}].
-        custom_fields: List of custom field values, e.g. [{"custom_field_id": 1, "value": "INV-2026-0001"}].
+        taxes: List of taxes. For example: [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.0}] Each object has:
+            - tax_type_id (int): ID of the tax type
+            - name (str): Tax name (e.g. VAT)
+            - percent (float): Tax percentage, 0-100 (e.g. 21)
+            - amount (float): Tax amount in the document currency (e.g. 21.00)
+        custom_fields: List of custom field values. For example: [{"custom_field_id": 1, "value": "INV-2026-0001"}] Each object has:
+            - custom_field_id (int): ID of the custom field
+            - value (str): Value for the custom field (e.g. INV-2026-0001)
         discount_type: none, fixed, or percentage.
         tax_included: Whether tax is included in prices: true or false.
         currency_id: Currency ID.
@@ -800,7 +875,7 @@ async def create_invoice(customer_id: int, invoice_number: str, invoice_date: st
     if taxes:
         payload["taxes"] = [t.model_dump(exclude_unset=True) for t in taxes]
     if custom_fields:
-        payload["customFields"] = [c.model_dump(exclude_unset=True) for c in custom_fields]
+        payload["customFields"] = [{"id": c.custom_field_id, "value": c.value} for c in custom_fields]
     return await get_client().create_invoice(payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
@@ -813,10 +888,14 @@ async def update_invoice(id: int, customer_id: int = None, invoice_number: str =
         id: The unique ID of the invoice to update.
         customer_id: Updated customer ID.
         invoice_number: Updated invoice number.
-        invoice_date: Invoice date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD).
+        invoice_date: ISO 8601 format (2026-06-22T15:00:00-04:00). Updated invoice datetime; normalized to UTC.
         template_name: Invoice template: invoice1, invoice2, or invoice3.
-        items: List of line items, e.g. [{"name": "Consulting", "quantity": 1, "price": 100.00}].
-        due_date: Due date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD).
+        items: List of line items. For example: [{"name": "Consulting services", "quantity": 2.5, "price": 100.0, "description": "Advisory"}] Each object has:
+            - name (str): Line item name (e.g. Consulting services)
+            - quantity (float): Quantity, must be > 0 (e.g. 2.5)
+            - price (float): Unit price in the document currency, >= 0 (e.g. 100.00)
+            - description (str): Line item description
+        due_date: ISO 8601 date format (2026-06-22). Updated due date.
         discount: Updated discount amount, >= 0.
         discount_val: Updated discount value, >= 0.
         sub_total: Updated sub total, >= 0.
@@ -824,8 +903,14 @@ async def update_invoice(id: int, customer_id: int = None, invoice_number: str =
         tax: Updated tax amount, >= 0.
         exchange_rate: Updated exchange rate as a numeric string.
         notes: Updated invoice notes.
-        taxes: List of taxes, e.g. [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.00}].
-        custom_fields: List of custom field values.
+        taxes: List of taxes. For example: [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.0}] Each object has:
+            - tax_type_id (int): ID of the tax type
+            - name (str): Tax name (e.g. VAT)
+            - percent (float): Tax percentage, 0-100 (e.g. 21)
+            - amount (float): Tax amount in the document currency (e.g. 21.00)
+        custom_fields: List of custom field values. For example: [{"custom_field_id": 1, "value": "INV-2026-0001"}] Each object has:
+            - custom_field_id (int): ID of the custom field
+            - value (str): Value for the custom field (e.g. INV-2026-0001)
         discount_type: none, fixed, or percentage.
         tax_included: Whether tax is included in prices: true or false.
         currency_id: Updated currency ID.
@@ -848,7 +933,7 @@ async def update_invoice(id: int, customer_id: int = None, invoice_number: str =
     if taxes:
         payload["taxes"] = [t.model_dump(exclude_unset=True) for t in taxes]
     if custom_fields:
-        payload["customFields"] = [c.model_dump(exclude_unset=True) for c in custom_fields]
+        payload["customFields"] = [{"id": c.custom_field_id, "value": c.value} for c in custom_fields]
     if isinstance(current, dict):
         for k in ("customer_id", "invoice_number", "invoice_date", "template_name", "discount", "discount_val", "sub_total", "total", "tax", "exchange_rate"):
             if k not in payload:
@@ -868,7 +953,7 @@ async def update_invoice(id: int, customer_id: int = None, invoice_number: str =
     return await get_client().update_invoice(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Invoices By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Invoices By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_invoices_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete an invoice by ID.
@@ -884,6 +969,7 @@ async def delete_invoices_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
 )
 async def send_invoice(id: int, to: str, from_: str, subject: str, body: str, cc: str = "", bcc: str = "", ctx: Context = None) -> dict[str, Any]:
     """Send an invoice via email.
+    Sends an email through the backend's configured mailer (external side effect).
 
     Args:
         id: The unique ID of the invoice to send.
@@ -970,8 +1056,8 @@ async def list_all_estimates(include_all_fields: bool = False, page: int = 0, pa
 
     Args:
         include_all_fields: Default False (common fields only). Set True for all fields.
-        page: Page number, 0 uses the server default.
-        page_size: Records per page, 0 returns all (Default: 10).
+        page: Page number, >= 0; 0 uses the server default.
+        page_size: Records per page, 0 returns all, 1-500 (Default: 10).
     """
     data = await get_client().list_all_estimates(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False, page=page, page_size=page_size)
     return {"items": json_to_toon(data)}
@@ -997,10 +1083,14 @@ async def create_estimate(customer_id: int, estimate_number: str, estimate_date:
     Args:
         customer_id: ID of the customer.
         estimate_number: Unique estimate number (e.g. EST-0001).
-        estimate_date: Estimate date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD, e.g. 2026-06-22).
+        estimate_date: ISO 8601 date format (2026-06-22). Estimate date.
         template_name: Estimate template: estimate1, estimate2, or estimate3.
-        items: List of line items, e.g. [{"name": "Consulting", "quantity": 1, "price": 100.00}].
-        expiry_date: Expiry date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD).
+        items: List of line items. For example: [{"name": "Consulting services", "quantity": 2.5, "price": 100.0, "description": "Advisory"}] Each object has:
+            - name (str): Line item name (e.g. Consulting services)
+            - quantity (float): Quantity, must be > 0 (e.g. 2.5)
+            - price (float): Unit price in the document currency, >= 0 (e.g. 100.00)
+            - description (str): Line item description
+        expiry_date: ISO 8601 date format (2026-06-22). Expiry date.
         discount: Discount amount, >= 0.
         discount_val: Discount value, >= 0.
         sub_total: Sub total, >= 0; recomputed server-side.
@@ -1008,8 +1098,14 @@ async def create_estimate(customer_id: int, estimate_number: str, estimate_date:
         tax: Tax amount, >= 0; recomputed server-side.
         exchange_rate: Exchange rate as a numeric string (e.g. 1.0) (Default: 1).
         notes: Estimate notes.
-        taxes: List of taxes, e.g. [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.00}].
-        custom_fields: List of custom field values.
+        taxes: List of taxes. For example: [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.0}] Each object has:
+            - tax_type_id (int): ID of the tax type
+            - name (str): Tax name (e.g. VAT)
+            - percent (float): Tax percentage, 0-100 (e.g. 21)
+            - amount (float): Tax amount in the document currency (e.g. 21.00)
+        custom_fields: List of custom field values. For example: [{"custom_field_id": 1, "value": "INV-2026-0001"}] Each object has:
+            - custom_field_id (int): ID of the custom field
+            - value (str): Value for the custom field (e.g. INV-2026-0001)
         discount_type: none, fixed, or percentage.
         tax_included: Whether tax is included in prices: true or false.
         currency_id: Currency ID.
@@ -1035,7 +1131,7 @@ async def create_estimate(customer_id: int, estimate_number: str, estimate_date:
     if taxes:
         payload["taxes"] = [t.model_dump(exclude_unset=True) for t in taxes]
     if custom_fields:
-        payload["customFields"] = [c.model_dump(exclude_unset=True) for c in custom_fields]
+        payload["customFields"] = [{"id": c.custom_field_id, "value": c.value} for c in custom_fields]
     return await get_client().create_estimate(payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
@@ -1048,10 +1144,14 @@ async def update_estimate(id: int, customer_id: int = None, estimate_number: str
         id: The unique ID of the estimate to update.
         customer_id: Updated customer ID.
         estimate_number: Updated estimate number.
-        estimate_date: Estimate date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD).
+        estimate_date: ISO 8601 date format (2026-06-22). Updated estimate date.
         template_name: Estimate template: estimate1, estimate2, or estimate3.
-        items: List of line items, e.g. [{"name": "Consulting", "quantity": 1, "price": 100.00}].
-        expiry_date: Expiry date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD).
+        items: List of line items. For example: [{"name": "Consulting services", "quantity": 2.5, "price": 100.0, "description": "Advisory"}] Each object has:
+            - name (str): Line item name (e.g. Consulting services)
+            - quantity (float): Quantity, must be > 0 (e.g. 2.5)
+            - price (float): Unit price in the document currency, >= 0 (e.g. 100.00)
+            - description (str): Line item description
+        expiry_date: ISO 8601 date format (2026-06-22). Updated expiry date.
         discount: Updated discount amount, >= 0.
         discount_val: Updated discount value, >= 0.
         sub_total: Updated sub total, >= 0.
@@ -1059,8 +1159,14 @@ async def update_estimate(id: int, customer_id: int = None, estimate_number: str
         tax: Updated tax amount, >= 0.
         exchange_rate: Updated exchange rate as a numeric string.
         notes: Updated estimate notes.
-        taxes: List of taxes, e.g. [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.00}].
-        custom_fields: List of custom field values.
+        taxes: List of taxes. For example: [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.0}] Each object has:
+            - tax_type_id (int): ID of the tax type
+            - name (str): Tax name (e.g. VAT)
+            - percent (float): Tax percentage, 0-100 (e.g. 21)
+            - amount (float): Tax amount in the document currency (e.g. 21.00)
+        custom_fields: List of custom field values. For example: [{"custom_field_id": 1, "value": "INV-2026-0001"}] Each object has:
+            - custom_field_id (int): ID of the custom field
+            - value (str): Value for the custom field (e.g. INV-2026-0001)
         discount_type: none, fixed, or percentage.
         tax_included: Whether tax is included in prices: true or false.
         currency_id: Updated currency ID.
@@ -1083,7 +1189,7 @@ async def update_estimate(id: int, customer_id: int = None, estimate_number: str
     if taxes:
         payload["taxes"] = [t.model_dump(exclude_unset=True) for t in taxes]
     if custom_fields:
-        payload["customFields"] = [c.model_dump(exclude_unset=True) for c in custom_fields]
+        payload["customFields"] = [{"id": c.custom_field_id, "value": c.value} for c in custom_fields]
     if isinstance(current, dict):
         for k in ("customer_id", "estimate_number", "estimate_date", "template_name", "discount", "discount_val", "sub_total", "total", "tax", "exchange_rate"):
             if k not in payload:
@@ -1103,7 +1209,7 @@ async def update_estimate(id: int, customer_id: int = None, estimate_number: str
     return await get_client().update_estimate(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Estimates By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Estimates By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_estimates_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete an estimate by ID.
@@ -1119,6 +1225,7 @@ async def delete_estimates_by_id(id: int, ctx: Context = None) -> dict[str, Any]
 )
 async def send_estimate(id: int, to: str, from_: str, subject: str, body: str, cc: str = "", bcc: str = "", ctx: Context = None) -> dict[str, Any]:
     """Send an estimate via email.
+    Sends an email through the backend's configured mailer (external side effect).
 
     Args:
         id: The unique ID of the estimate to send.
@@ -1216,8 +1323,8 @@ async def list_all_expenses(include_all_fields: bool = False, page: int = 0, pag
 
     Args:
         include_all_fields: Default False (common fields only). Set True for all fields.
-        page: Page number, 0 uses the server default.
-        page_size: Records per page, 0 returns all (Default: 10).
+        page: Page number, >= 0; 0 uses the server default.
+        page_size: Records per page, 0 returns all, 1-500 (Default: 10).
     """
     data = await get_client().list_all_expenses(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False, page=page, page_size=page_size)
     return {"items": json_to_toon(data)}
@@ -1241,7 +1348,7 @@ async def create_expense(expense_date: str, expense_category_id: int, amount: fl
     """Create a new expense.
 
     Args:
-        expense_date: Expense date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD, e.g. 2026-06-22).
+        expense_date: ISO 8601 date format (2026-06-22). Expense date.
         expense_category_id: ID of the expense category.
         amount: Expense amount, >= 0 (e.g. 100.00).
         currency_id: ID of the currency (defaults to company currency if omitted).
@@ -1266,7 +1373,7 @@ async def update_expense(id: int, expense_date: str = None, expense_category_id:
 
     Args:
         id: The unique ID of the expense to update.
-        expense_date: Expense date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD).
+        expense_date: ISO 8601 date format (2026-06-22). Updated expense date.
         expense_category_id: Updated expense category ID.
         amount: Updated expense amount, >= 0.
         currency_id: Updated currency ID.
@@ -1280,6 +1387,13 @@ async def update_expense(id: int, expense_date: str = None, expense_category_id:
     for k, v in [("expense_date", expense_date), ("expense_category_id", expense_category_id), ("amount", amount), ("currency_id", currency_id), ("expense_number", expense_number), ("payment_method_id", payment_method_id), ("customer_id", customer_id), ("notes", notes), ("exchange_rate", exchange_rate)]:
         if v is not None:
             payload[k] = v
+    required = ("expense_date", "expense_category_id", "amount", "currency_id", "exchange_rate")
+    if any(k not in payload for k in required):
+        current = await get_client().get_expense_by_id(id, get_user_token(), include_all_fields=True)
+        if isinstance(current, dict):
+            for k in required + ("expense_number", "payment_method_id", "customer_id", "notes"):
+                if k not in payload and current.get(k) is not None:
+                    payload[k] = current[k]
     if "currency_id" not in payload:
         payload["currency_id"] = await get_client().resolve_company_currency_id(get_user_token())
     if "exchange_rate" not in payload:
@@ -1287,7 +1401,7 @@ async def update_expense(id: int, expense_date: str = None, expense_category_id:
     return await get_client().update_expense(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Expenses By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Expenses By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_expenses_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete an expense by ID.
@@ -1306,7 +1420,7 @@ async def duplicate_expense(id: int, expense_date: str, ctx: Context = None) -> 
 
     Args:
         id: The unique ID of the expense to duplicate.
-        expense_date: Expense date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD, e.g. 2026-06-22) for the duplicate.
+        expense_date: ISO 8601 date format (2026-06-22). Expense date for the duplicate.
     """
     return await get_client().duplicate_expense(id, {"expense_date": expense_date}, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
@@ -1368,10 +1482,16 @@ async def update_expense_category(id: int, name: str = None, description: str = 
     for k, v in [("name", name), ("description", description)]:
         if v is not None:
             payload[k] = v
+    if "name" not in payload:
+        current = await get_client().get_expense_category_by_id(id, get_user_token(), include_all_fields=True)
+        if isinstance(current, dict):
+            for k in ("name", "description"):
+                if k not in payload and current.get(k) is not None:
+                    payload[k] = current[k]
     return await get_client().update_expense_category(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Expense Category By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Expense Category By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_expense_category_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete an expense category by ID.
@@ -1394,8 +1514,8 @@ async def list_all_payments(include_all_fields: bool = False, page: int = 0, pag
 
     Args:
         include_all_fields: Default False (common fields only). Set True for all fields.
-        page: Page number, 0 uses the server default.
-        page_size: Records per page, 0 returns all (Default: 10).
+        page: Page number, >= 0; 0 uses the server default.
+        page_size: Records per page, 0 returns all, 1-500 (Default: 10).
     """
     data = await get_client().list_all_payments(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False, page=page, page_size=page_size)
     return {"items": json_to_toon(data)}
@@ -1419,7 +1539,7 @@ async def create_payment(payment_date: str, customer_id: int, amount: float, pay
     """Create a new payment.
 
     Args:
-        payment_date: Payment date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD, e.g. 2026-06-22).
+        payment_date: ISO 8601 date format (2026-06-22). Payment date.
         customer_id: ID of the customer.
         amount: Payment amount, >= 0 (e.g. 100.00).
         payment_number: Unique payment number (e.g. PAY-0001).
@@ -1444,7 +1564,7 @@ async def update_payment(id: int, payment_date: str = None, customer_id: int = N
 
     Args:
         id: The unique ID of the payment to update.
-        payment_date: Payment date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD).
+        payment_date: ISO 8601 date format (2026-06-22). Updated payment date.
         customer_id: Updated customer ID.
         amount: Updated payment amount, >= 0.
         payment_number: Updated payment number.
@@ -1458,6 +1578,13 @@ async def update_payment(id: int, payment_date: str = None, customer_id: int = N
     for k, v in [("payment_date", payment_date), ("customer_id", customer_id), ("amount", amount), ("payment_number", payment_number), ("invoice_id", invoice_id), ("payment_method_id", payment_method_id), ("notes", notes), ("currency_id", currency_id), ("exchange_rate", exchange_rate)]:
         if v is not None:
             payload[k] = v
+    required = ("payment_date", "customer_id", "amount", "payment_number", "currency_id", "exchange_rate")
+    if any(k not in payload for k in required):
+        current = await get_client().get_payment_by_id(id, get_user_token(), include_all_fields=True)
+        if isinstance(current, dict):
+            for k in required + ("invoice_id", "payment_method_id", "notes"):
+                if k not in payload and current.get(k) is not None:
+                    payload[k] = current[k]
     if "exchange_rate" not in payload:
         payload["exchange_rate"] = "1"
     if "currency_id" not in payload:
@@ -1465,7 +1592,7 @@ async def update_payment(id: int, payment_date: str = None, customer_id: int = N
     return await get_client().update_payment(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Payments By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Payments By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_payments_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete a payment by ID.
@@ -1481,6 +1608,7 @@ async def delete_payments_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
 )
 async def send_payment(id: int, to: str, from_: str, subject: str, body: str, cc: str = "", bcc: str = "", ctx: Context = None) -> dict[str, Any]:
     """Send a payment receipt via email.
+    Sends an email through the backend's configured mailer (external side effect).
 
     Args:
         id: The unique ID of the payment.
@@ -1572,7 +1700,7 @@ async def update_payment_method(id: int, name: str, ctx: Context = None) -> dict
     return await get_client().update_payment_method(id, {"name": name}, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Payment Method By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Payment Method By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_payment_method_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete a payment method by ID.
@@ -1659,10 +1787,20 @@ async def update_custom_field(id: int, name: str = None, label: str = None, mode
     for k, v in [("name", name), ("label", label), ("model_type", model_type), ("order", order), ("type", type), ("is_required", is_required), ("options", options), ("placeholder", placeholder)]:
         if v is not None:
             payload[k] = v
+    required = ("name", "label", "model_type", "order", "type", "is_required")
+    if any(k not in payload for k in required):
+        current = await get_client().get_custom_field_by_id(id, get_user_token(), include_all_fields=True)
+        if isinstance(current, dict):
+            for k in required + ("options", "placeholder"):
+                if k not in payload and current.get(k) is not None:
+                    v = current[k]
+                    if k == "model_type":
+                        v = _full_model_type(str(v))
+                    payload[k] = v
     return await get_client().update_custom_field(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Custom Field By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Custom Field By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_custom_field_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete a custom field by ID.
@@ -1748,10 +1886,16 @@ async def update_tax_type(id: int, name: str = None, calculation_type: str = Non
     for k, v in [("name", name), ("calculation_type", calculation_type), ("percent", percent), ("fixed_amount", fixed_amount), ("description", description), ("compound_tax", compound_tax), ("collective_tax", collective_tax)]:
         if v is not None:
             payload[k] = v
+    if "name" not in payload or "calculation_type" not in payload:
+        current = await get_client().get_tax_type_by_id(id, get_user_token(), include_all_fields=True)
+        if isinstance(current, dict):
+            for k in ("name", "calculation_type", "percent", "fixed_amount", "description"):
+                if k not in payload and current.get(k) is not None:
+                    payload[k] = current[k]
     return await get_client().update_tax_type(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Tax Type By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Tax Type By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_tax_type_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete a tax type by ID.
@@ -1769,13 +1913,15 @@ async def delete_tax_type_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
 @mcp.tool(
     tags={"basic", "invoiceshelf"}, annotations=ToolAnnotations(title="List All Notes", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
-async def list_all_notes(include_all_fields: bool = False, ctx: Context = None) -> dict[str, Any]:
+async def list_all_notes(include_all_fields: bool = False, page: int = 0, page_size: int = 10, ctx: Context = None) -> dict[str, Any]:
     """List all note records.
 
     Args:
         include_all_fields: Default False (common fields only). Set True for all fields.
+        page: Page number, >= 0; 0 uses the server default.
+        page_size: Records per page, 0 returns all, 1-500 (Default: 10).
     """
-    data = await get_client().list_all_notes(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False)
+    data = await get_client().list_all_notes(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False, page=page, page_size=page_size)
     return {"items": json_to_toon(data)}
 
 @mcp.tool(
@@ -1824,10 +1970,17 @@ async def update_note(id: int, type: str = None, name: str = None, notes: str = 
     for k, v in [("type", type), ("name", name), ("notes", notes), ("is_default", is_default)]:
         if v is not None:
             payload[k] = v
+    required = ("type", "name", "notes", "is_default")
+    if any(k not in payload for k in required):
+        current = await get_client().get_note_by_id(id, get_user_token(), include_all_fields=True)
+        if isinstance(current, dict):
+            for k in required:
+                if k not in payload and current.get(k) is not None:
+                    payload[k] = current[k]
     return await get_client().update_note(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Note By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Note By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_note_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete a note by ID.
@@ -1850,8 +2003,8 @@ async def list_all_recurring_invoices(include_all_fields: bool = False, page: in
 
     Args:
         include_all_fields: Default False (common fields only). Set True for all fields.
-        page: Page number, 0 uses the server default.
-        page_size: Records per page, 0 returns all (Default: 10).
+        page: Page number, >= 0; 0 uses the server default.
+        page_size: Records per page, 0 returns all, 1-500 (Default: 10).
     """
     data = await get_client().list_all_recurring_invoices(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False, page=page, page_size=page_size)
     return {"items": json_to_toon(data)}
@@ -1876,21 +2029,29 @@ async def create_recurring_invoice(customer_id: int, starts_at: str, frequency: 
 
     Args:
         customer_id: ID of the customer.
-        starts_at: Start date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD, e.g. 2026-06-22).
+        starts_at: ISO 8601 format (2026-06-22T15:00:00-04:00). Start datetime; normalized to UTC.
         frequency: Cron expression for the schedule (e.g. 0 0 1 * * = monthly).
         status: active, on_hold, or completed (Default: active).
         limit_by: count or date.
         send_automatically: Send generated invoices automatically: true or false.
-        items: List of line items, e.g. [{"name": "Consulting", "quantity": 1, "price": 100.00}].
+        items: List of line items. For example: [{"name": "Consulting services", "quantity": 2.5, "price": 100.0, "description": "Advisory"}] Each object has:
+            - name (str): Line item name (e.g. Consulting services)
+            - quantity (float): Quantity, must be > 0 (e.g. 2.5)
+            - price (float): Unit price in the document currency, >= 0 (e.g. 100.00)
+            - description (str): Line item description
         limit_count: Number of invoices to generate before stopping, >= 1 (e.g. 12). Required when limit_by is COUNT.
-        limit_date: End date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD, e.g. 2026-06-22). Required when limit_by is DATE.
+        limit_date: ISO 8601 date format (2026-06-22). End date. Required when limit_by is DATE.
         exchange_rate: Exchange rate as a numeric string (e.g. 1.0) (Default: 1).
         discount: Discount amount, >= 0.
         discount_val: Discount value, >= 0.
         sub_total: Sub total, >= 0; recomputed server-side.
         total: Grand total, >= 0; recomputed server-side.
         tax: Tax amount, >= 0; recomputed server-side.
-        taxes: List of taxes, e.g. [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.00}].
+        taxes: List of taxes. For example: [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.0}] Each object has:
+            - tax_type_id (int): ID of the tax type
+            - name (str): Tax name (e.g. VAT)
+            - percent (float): Tax percentage, 0-100 (e.g. 21)
+            - amount (float): Tax amount in the document currency (e.g. 21.00)
         currency_id: Currency ID.
         notes: Notes.
     """
@@ -1924,21 +2085,29 @@ async def update_recurring_invoice(id: int, customer_id: int = None, starts_at: 
     Args:
         id: The unique ID of the recurring invoice to update.
         customer_id: Updated customer ID.
-        starts_at: Start date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD).
+        starts_at: ISO 8601 format (2026-06-22T15:00:00-04:00). Updated start datetime; normalized to UTC.
         frequency: Updated cron expression.
         status: active, on_hold, or completed.
         limit_by: count or date.
         send_automatically: Updated auto-send flag: true or false.
-        items: List of line items, e.g. [{"name": "Consulting", "quantity": 1, "price": 100.00}].
+        items: List of line items. For example: [{"name": "Consulting services", "quantity": 2.5, "price": 100.0, "description": "Advisory"}] Each object has:
+            - name (str): Line item name (e.g. Consulting services)
+            - quantity (float): Quantity, must be > 0 (e.g. 2.5)
+            - price (float): Unit price in the document currency, >= 0 (e.g. 100.00)
+            - description (str): Line item description
         limit_count: Updated limit count.
-        limit_date: Updated limit date in ISO 8601 format (2026-06-22T15:00:00-04:00); only the date is stored (YYYY-MM-DD).
+        limit_date: ISO 8601 date format (2026-06-22). Updated limit date.
         exchange_rate: Updated exchange rate as a numeric string.
         discount: Updated discount amount, >= 0.
         discount_val: Updated discount value, >= 0.
         sub_total: Updated sub total, >= 0.
         total: Updated grand total, >= 0.
         tax: Updated tax amount, >= 0.
-        taxes: List of taxes, e.g. [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.00}].
+        taxes: List of taxes. For example: [{"tax_type_id": 1, "name": "VAT", "percent": 21, "amount": 21.0}] Each object has:
+            - tax_type_id (int): ID of the tax type
+            - name (str): Tax name (e.g. VAT)
+            - percent (float): Tax percentage, 0-100 (e.g. 21)
+            - amount (float): Tax amount in the document currency (e.g. 21.00)
         currency_id: Updated currency ID.
         notes: Updated notes.
     """
@@ -2024,7 +2193,8 @@ async def create_role(name: str, abilities: list[RoleAbility], ctx: Context = No
 
     Args:
         name: Name of the role (e.g. Manager).
-        abilities: List of RoleAbility objects to grant, e.g. [{"ability": "customers.create"}, {"ability": "invoices.view"}].
+        abilities: List of RoleAbility objects to grant. For example: [{"ability": "customers.create"}] Each object has:
+            - ability (str): Ability key, e.g. customers.create, invoices.view, or expenses.delete
     """
     payload = {"name": name, "abilities": [{"ability": a.ability} for a in abilities]}
     return await get_client().create_role(payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
@@ -2038,17 +2208,33 @@ async def update_role(id: int, name: str = None, abilities: list[RoleAbility] = 
     Args:
         id: The unique ID of the role to update.
         name: Updated name of the role.
-        abilities: List of RoleAbility objects to grant, e.g. [{"ability": "customers.create"}].
+        abilities: List of RoleAbility objects to grant. For example: [{"ability": "customers.create"}] Each object has:
+            - ability (str): Ability key, e.g. customers.create, invoices.view, or expenses.delete
     """
     payload = {}
     if name is not None:
         payload["name"] = name
     if abilities is not None:
         payload["abilities"] = [{"ability": a.ability} for a in abilities]
+    if "name" not in payload or "abilities" not in payload:
+        current = await get_client().get_role_by_id(id, get_user_token(), include_all_fields=True)
+        if isinstance(current, dict):
+            if "name" not in payload and current.get("name") is not None:
+                payload["name"] = current["name"]
+            if "abilities" not in payload:
+                converted = []
+                for item in current.get("abilities") or []:
+                    if isinstance(item, str):
+                        converted.append({"ability": item})
+                    elif isinstance(item, dict):
+                        ab = item.get("ability") or item.get("name")
+                        if ab:
+                            converted.append({"ability": ab})
+                payload["abilities"] = converted
     return await get_client().update_role(id, payload, get_user_token(), include_all_fields=ALLOW_ALL_AGGREGATE)
 
 @mcp.tool(
-    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Role By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False)
+    tags={"primary", "invoiceshelf"}, annotations=ToolAnnotations(title="Delete Role By Id", readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=False)
 )
 async def delete_role_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
     """Delete a role by ID.
@@ -2064,19 +2250,39 @@ async def delete_role_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
 # =============================================================================
 
 def main():
-    if not os.getenv("INVOICESHELF_BASE_URL"):
+    from urllib.parse import urlsplit
+
+    base = (os.getenv("INVOICESHELF_BASE_URL") or "").strip()
+    if not base:
         print("ERROR: INVOICESHELF_BASE_URL environment variable is required", file=sys.stderr)
         print("Example: export INVOICESHELF_BASE_URL=http://invoiceshelf-app:8080", file=sys.stderr)
         sys.exit(1)
+    parts = urlsplit(base)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        print("ERROR: INVOICESHELF_BASE_URL must be an http:// or https:// URL with a host", file=sys.stderr)
+        sys.exit(1)
+    public = (os.getenv("INVOICESHELF_PUBLIC_URL") or "").strip()
+    if public:
+        pparts = urlsplit(public)
+        if pparts.scheme not in ("http", "https") or not pparts.netloc:
+            print("ERROR: INVOICESHELF_PUBLIC_URL must be an http:// or https:// URL with a host", file=sys.stderr)
+            sys.exit(1)
 
     port_env = os.getenv("MCP_SERVER_PORT")
     if not port_env:
         print("ERROR: MCP_SERVER_PORT environment variable is required", file=sys.stderr)
         print("Example: export MCP_SERVER_PORT=5821", file=sys.stderr)
         sys.exit(1)
+    try:
+        port = int(port_env)
+    except ValueError:
+        print("ERROR: MCP_SERVER_PORT must be an integer between 1 and 65535", file=sys.stderr)
+        sys.exit(1)
+    if port < 1 or port > 65535:
+        print("ERROR: MCP_SERVER_PORT must be an integer between 1 and 65535", file=sys.stderr)
+        sys.exit(1)
 
     host = "0.0.0.0"
-    port = int(port_env)
     path = "/mcp"
     if IS_STATEFUL:
         app = mcp.http_app(path=path)

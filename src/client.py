@@ -24,6 +24,9 @@ COMMON_FIELDS: dict[str, set[str]] = {
     "role": {"id", "name", "title"},
     "recurring_invoice": {"id", "customer_id", "frequency", "status", "total"},
     "company": {"id", "name", "slug", "owner_id"},
+    "currency": {"id", "name", "code"},
+    "country": {"id", "name", "code"},
+    "user": {"id", "name", "email", "role"},
     "timezone": {"value", "key"},
     "date_format": {"display_date", "carbon_format_value", "moment_format_value"},
     "time_format": {"display_time", "carbon_format_value", "moment_format_value"},
@@ -114,21 +117,61 @@ def _apply_money_factor(data: Any, factor: float, precision: int, is_outbound: b
                 data[k] = _convert_money(amt, factor, precision, is_outbound)
 
 
-def _normalize_datetime(value: str) -> str:
-    if re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}', value):
-        parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        parsed = parsed.astimezone(dt.timezone.utc)
-        return parsed.strftime('%Y-%m-%d')
+DATE_ONLY_FIELDS: set[str] = {
+    "due_date", "estimate_date", "expiry_date", "expense_date",
+    "payment_date", "limit_date",
+}
+DATETIME_FIELDS: set[str] = {"invoice_date", "starts_at"}
+
+_ISO_DATETIME_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}:\d{2}|Z)$"
+)
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_iso_datetime(value: str) -> dt.datetime:
+    if not isinstance(value, str) or not _ISO_DATETIME_RE.match(value):
+        raise ValueError(
+            f"Invalid datetime: {value!r}. Timezone offset is required. "
+            "Must use format: 2026-06-22T15:00:00-04:00"
+        )
+    return dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _validate_date_only(value: str) -> str:
+    if not isinstance(value, str) or not _ISO_DATE_RE.match(value):
+        raise ValueError(
+            f"Invalid date: {value!r}. Must use date-only format: 2026-06-22"
+        )
+    try:
+        dt.date.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid date: {value!r}. Must use date-only format: 2026-06-22"
+        ) from exc
     return value
 
 
+def _normalize_datetime(value: str) -> str:
+    """Validate ISO 8601 input with offset and return UTC backend wire format."""
+    parsed = _parse_iso_datetime(value).astimezone(dt.timezone.utc)
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _denormalize_datetime(value: str) -> str:
-    if re.match(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$', value):
-        parsed = dt.datetime.strptime(value, '%Y-%m-%d %H:%M:%S')
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-        return parsed.strftime('%Y-%m-%dT%H:%M:%S+00:00')
+    """Normalize backend/ISO timestamps to ISO 8601 with an explicit +00:00 offset."""
+    parsed: Optional[dt.datetime] = None
+    if re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?$", value):
+        parsed = dt.datetime.fromisoformat(value)
+    elif _ISO_DATETIME_RE.match(value):
+        try:
+            parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return value
+    if parsed is not None:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
     return value
 
 
@@ -142,34 +185,79 @@ def _denormalize_response(data: Any) -> Any:
     return data
 
 
+def _validate_http_url(value: str, env_name: str) -> str:
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise ValueError(
+            f"{env_name} must be an http:// or https:// URL with a host: {value!r}"
+        )
+    return value.rstrip("/")
+
+
+def _filter_paginator(paginator: Any, common: set[str]) -> Any:
+    if isinstance(paginator, dict) and isinstance(paginator.get("data"), list):
+        result = dict(paginator)
+        result["data"] = _filter_fields(paginator["data"], common)
+        return result
+    if isinstance(paginator, list):
+        return _filter_fields(paginator, common)
+    return paginator
+
+
+
+def _pagination_params(page: Any, page_size: Any) -> dict[str, str]:
+    if isinstance(page, bool) or not isinstance(page, int) or page < 0:
+        raise ValueError(f"Invalid page: {page!r}. Must be an integer >= 0 (0 uses default).")
+    if (
+        isinstance(page_size, bool)
+        or not isinstance(page_size, int)
+        or page_size < 0
+        or page_size > 500
+    ):
+        raise ValueError(
+            f"Invalid page_size: {page_size!r}. Must be 0 (all) or an integer 1-500."
+        )
+    params: dict[str, str] = {}
+    if page_size > 0:
+        params["limit"] = str(page_size)
+        params["page"] = str(page if page > 0 else 1)
+    else:
+        params["limit"] = "all"
+    return params
+
 class InvoiceShelfClient:
 
     def __init__(self, base_url: Optional[str] = None):
-        self.base_url = (base_url or os.getenv("INVOICESHELF_BASE_URL", "")).rstrip("/")
-        if not self.base_url:
+        raw_base = base_url or os.getenv("INVOICESHELF_BASE_URL", "")
+        if not raw_base:
             raise ValueError(
                 "InvoiceShelf URL required. Set INVOICESHELF_BASE_URL env var "
                 "or pass base_url."
             )
-        self.public_url = os.getenv("INVOICESHELF_PUBLIC_URL", "").rstrip("/") or self.base_url
+        self.base_url = _validate_http_url(raw_base, "INVOICESHELF_BASE_URL")
+        raw_public = os.getenv("INVOICESHELF_PUBLIC_URL", "").strip()
+        self.public_url = (
+            _validate_http_url(raw_public, "INVOICESHELF_PUBLIC_URL")
+            if raw_public
+            else self.base_url
+        )
+        self._internal_origin_re = re.compile(
+            re.escape(self.base_url) + r"(?=$|[/?#\"'\s<])"
+        )
         # When a public URL is configured, forward its origin to the backend via
         # Host / X-Forwarded-Proto so the backend builds links (JSON responses
         # AND email bodies) with the public-facing origin instead of the internal
         # Docker host. The backend derives links from the request Host header.
         self._public_headers: dict[str, str] = {}
         if self.public_url != self.base_url:
-            try:
-                parts = urlsplit(self.public_url)
-                if parts.netloc:
-                    self._public_headers["Host"] = parts.netloc
-                    self._public_headers["X-Forwarded-Proto"] = (parts.scheme or "http").lower()
-                    if parts.port:
-                        self._public_headers["X-Forwarded-Port"] = str(parts.port)
-            except ValueError:
-                self._public_headers = {}
+            parts = urlsplit(self.public_url)
+            self._public_headers["Host"] = parts.netloc
+            self._public_headers["X-Forwarded-Proto"] = parts.scheme.lower()
+            if parts.port:
+                self._public_headers["X-Forwarded-Port"] = str(parts.port)
         self._currencies_by_id: dict[int, dict] = {}
         self._currency_seeding: bool = False
-        self._bootstrap_seeded: bool = False
+        self._bootstrap_cache: dict[str, dict[str, Any]] = {}
         self._company_default_precision: int = 2
         self._company_currency_id: Optional[int] = None
 
@@ -185,6 +273,17 @@ class InvoiceShelfClient:
         headers.update(self._public_headers)
         async with httpx.AsyncClient(timeout=60.0) as client:
             response = await client.request(method, url, headers=headers, **kwargs)
+            attempt = 0
+            while response.status_code == 429 and attempt < 3:
+                attempt += 1
+                retry_after = response.headers.get("retry-after", "")
+                try:
+                    delay = min(65.0, max(1.0, float(retry_after)))
+                except ValueError:
+                    delay = min(65.0, float(10 * attempt))
+                import asyncio
+                await asyncio.sleep(delay)
+                response = await client.request(method, url, headers=headers, **kwargs)
             if response.status_code >= 400:
                 body = response.text[:500]
                 raise httpx.HTTPStatusError(
@@ -230,10 +329,16 @@ class InvoiceShelfClient:
         return _denormalize_response(result)
 
     async def _normalize_payload(self, payload: dict[str, Any], api_key: Optional[str] = None) -> dict[str, Any]:
-        result = {
-            k: _normalize_datetime(v) if isinstance(v, str) else copy.deepcopy(v)
-            for k, v in payload.items()
-        }
+        result: dict[str, Any] = {}
+        for k, v in payload.items():
+            if isinstance(v, str) and v:
+                if k in DATETIME_FIELDS:
+                    result[k] = _normalize_datetime(v)
+                    continue
+                if k in DATE_ONLY_FIELDS:
+                    result[k] = _validate_date_only(v)
+                    continue
+            result[k] = copy.deepcopy(v)
         if api_key:
             await self._ensure_currencies(api_key)
             await self._ensure_company_currency(api_key)
@@ -241,7 +346,7 @@ class InvoiceShelfClient:
         return result
 
     def _rewrite_public_urls(self, data: Any) -> Any:
-        """Rewrite any client-facing URL built on the internal base origin to the public URL."""
+        """Rewrite internal base-origin URLs to the public origin at URL-origin boundaries."""
         if self.public_url == self.base_url:
             return data
         if isinstance(data, dict):
@@ -249,7 +354,7 @@ class InvoiceShelfClient:
         if isinstance(data, list):
             return [self._rewrite_public_urls(item) for item in data]
         if isinstance(data, str) and self.base_url in data:
-            return data.replace(self.base_url, self.public_url)
+            return self._internal_origin_re.sub(self.public_url, data)
         return data
 
     # =========================================================================
@@ -272,18 +377,28 @@ class InvoiceShelfClient:
             self._currency_seeding = False
 
     async def _ensure_company_currency(self, api_key: Optional[str] = None) -> None:
-        if self._bootstrap_seeded:
+        cache_key = api_key or ""
+        cached = self._bootstrap_cache.get(cache_key)
+        if cached is not None:
+            self._company_default_precision = int(cached.get("precision", 2))
+            self._company_currency_id = cached.get("currency_id")
             return
-        self._bootstrap_seeded = True
+        # Mark in-flight to avoid recursive bootstrap calls.
+        self._bootstrap_cache[cache_key] = {"precision": 2, "currency_id": None}
         try:
             data = await self.get(f"{PREFIX}/bootstrap", api_key)
             unwrapped = self._unwrap(data)
             ccc = (unwrapped or {}).get("current_company_currency") or {}
-            if ccc.get("precision") is not None:
-                self._company_default_precision = int(ccc["precision"])
-            if ccc.get("id") is not None:
-                self._company_currency_id = int(ccc["id"])
+            precision = int(ccc.get("precision", 2)) if ccc.get("precision") is not None else 2
+            currency_id = int(ccc["id"]) if ccc.get("id") is not None else None
+            self._bootstrap_cache[cache_key] = {
+                "precision": precision,
+                "currency_id": currency_id,
+            }
+            self._company_default_precision = precision
+            self._company_currency_id = currency_id
         except Exception:
+            self._bootstrap_cache[cache_key] = {"precision": 2, "currency_id": None}
             self._company_default_precision = 2
 
     async def resolve_company_currency_id(self, api_key: Optional[str] = None, provided: Any = None) -> int:
@@ -331,12 +446,7 @@ class InvoiceShelfClient:
     # =========================================================================
 
     async def list_all_customers(self, api_key: Optional[str] = None, include_all_fields: bool = False, page: int = 0, page_size: int = 10) -> Any:
-        params = {}
-        if page_size > 0:
-            params["limit"] = str(page_size)
-            params["page"] = str(page if page and page > 0 else 1)
-        else:
-            params["limit"] = "all"
+        params = _pagination_params(page, page_size)
         data = await self.get(f"{PREFIX}/customers", api_key, params=params or None)
         return self._apply(data, api_key, include_all_fields, "customer")
 
@@ -355,7 +465,7 @@ class InvoiceShelfClient:
     async def delete_customers(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/customers/delete", api_key, json={"ids": ids})
 
-    async def get_customer_stats(self, customer_id: int, api_key: Optional[str] = None, previous_year: bool = False) -> Any:
+    async def get_customer_stats(self, customer_id: int, api_key: Optional[str] = None, previous_year: bool = False, include_all_fields: bool = False) -> Any:
         params = {"previous_year": "true" if previous_year else "false"}
         data = await self.get(f"{PREFIX}/customers/{customer_id}/stats", api_key, params=params)
         unwrapped = self._unwrap(data)
@@ -363,25 +473,38 @@ class InvoiceShelfClient:
         # alongside the customer resource "data". Preserve meta so the tool
         # actually returns the statistics, not just the customer profile.
         if isinstance(data, dict) and isinstance(unwrapped, dict) and "meta" in data:
-            return {**unwrapped, "meta": data["meta"]}
-        return unwrapped
+            result = {**unwrapped, "meta": data["meta"]}
+        else:
+            result = unwrapped if isinstance(unwrapped, dict) else {}
+        if not include_all_fields:
+            meta = result.get("meta")
+            result = {k: v for k, v in result.items() if k in COMMON_FIELDS["customer"]}
+            if meta is not None:
+                result["meta"] = meta
+        return _denormalize_response(result)
 
-    async def get_customer_roles_by_id(self, customer_id: int, api_key: Optional[str] = None) -> Any:
+    async def get_customer_roles_by_id(self, customer_id: int, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         data = await self.get(f"{PREFIX}/customers/{customer_id}", api_key, keep_roles=True, convert_money=False)
         unwrapped = self._unwrap(data)
-        return {"roles": unwrapped.get("roles", []) if isinstance(unwrapped, dict) else []}
+        roles = []
+        if isinstance(unwrapped, dict):
+            top_level = unwrapped.get("roles")
+            if isinstance(top_level, list) and top_level:
+                roles = top_level
+            else:
+                company = unwrapped.get("company")
+                if isinstance(company, dict) and isinstance(company.get("roles"), list):
+                    roles = company["roles"]
+        if not include_all_fields:
+            roles = _filter_fields(roles, COMMON_FIELDS["role"])
+        return _denormalize_response({"roles": roles})
 
     # =========================================================================
     # Items
     # =========================================================================
 
     async def list_all_items(self, api_key: Optional[str] = None, include_all_fields: bool = False, page: int = 0, page_size: int = 10) -> Any:
-        params = {}
-        if page_size > 0:
-            params["limit"] = str(page_size)
-            params["page"] = str(page if page and page > 0 else 1)
-        else:
-            params["limit"] = "all"
+        params = _pagination_params(page, page_size)
         data = await self.get(f"{PREFIX}/items", api_key, params=params or None)
         return self._apply(data, api_key, include_all_fields, "item")
 
@@ -428,12 +551,7 @@ class InvoiceShelfClient:
     # =========================================================================
 
     async def list_all_invoices(self, api_key: Optional[str] = None, include_all_fields: bool = False, page: int = 0, page_size: int = 10) -> Any:
-        params = {}
-        if page_size > 0:
-            params["limit"] = str(page_size)
-            params["page"] = str(page if page and page > 0 else 1)
-        else:
-            params["limit"] = "all"
+        params = _pagination_params(page, page_size)
         data = await self.get(f"{PREFIX}/invoices", api_key, params=params or None)
         return self._apply(data, api_key, include_all_fields, "invoice")
 
@@ -481,12 +599,7 @@ class InvoiceShelfClient:
     # =========================================================================
 
     async def list_all_estimates(self, api_key: Optional[str] = None, include_all_fields: bool = False, page: int = 0, page_size: int = 10) -> Any:
-        params = {}
-        if page_size > 0:
-            params["limit"] = str(page_size)
-            params["page"] = str(page if page and page > 0 else 1)
-        else:
-            params["limit"] = "all"
+        params = _pagination_params(page, page_size)
         data = await self.get(f"{PREFIX}/estimates", api_key, params=params or None)
         return self._apply(data, api_key, include_all_fields, "estimate")
 
@@ -538,12 +651,7 @@ class InvoiceShelfClient:
     # =========================================================================
 
     async def list_all_expenses(self, api_key: Optional[str] = None, include_all_fields: bool = False, page: int = 0, page_size: int = 10) -> Any:
-        params = {}
-        if page_size > 0:
-            params["limit"] = str(page_size)
-            params["page"] = str(page if page and page > 0 else 1)
-        else:
-            params["limit"] = "all"
+        params = _pagination_params(page, page_size)
         data = await self.get(f"{PREFIX}/expenses", api_key, params=params or None)
         return self._apply(data, api_key, include_all_fields, "expense")
 
@@ -594,12 +702,7 @@ class InvoiceShelfClient:
     # =========================================================================
 
     async def list_all_payments(self, api_key: Optional[str] = None, include_all_fields: bool = False, page: int = 0, page_size: int = 10) -> Any:
-        params = {}
-        if page_size > 0:
-            params["limit"] = str(page_size)
-            params["page"] = str(page if page and page > 0 else 1)
-        else:
-            params["limit"] = "all"
+        params = _pagination_params(page, page_size)
         data = await self.get(f"{PREFIX}/payments", api_key, params=params or None)
         return self._apply(data, api_key, include_all_fields, "payment")
 
@@ -700,8 +803,36 @@ class InvoiceShelfClient:
     # Notes
     # =========================================================================
 
-    async def list_all_notes(self, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.get(f"{PREFIX}/notes", api_key)
+    async def list_all_notes(self, api_key: Optional[str] = None, include_all_fields: bool = False, page: int = 0, page_size: int = 10) -> Any:
+        _pagination_params(page, page_size)
+        if page_size == 0:
+            items: list[Any] = []
+            page_no = 1
+            while page_no <= 500:
+                raw = await self.get(
+                    f"{PREFIX}/notes", api_key,
+                    params={"limit": 100, "page": page_no},
+                )
+                page_items = self._unwrap(raw)
+                if not isinstance(page_items, list):
+                    page_items = []
+                items.extend(page_items)
+                meta = raw.get("meta") if isinstance(raw, dict) else None
+                last_page = meta.get("last_page") if isinstance(meta, dict) else None
+                if not page_items:
+                    break
+                if isinstance(last_page, int):
+                    if page_no >= last_page:
+                        break
+                elif len(page_items) < 100:
+                    break
+                page_no += 1
+            result = items
+            if not include_all_fields:
+                result = _filter_fields(result, COMMON_FIELDS["note"])
+            return _denormalize_response(result)
+        params = _pagination_params(page, page_size)
+        data = await self.get(f"{PREFIX}/notes", api_key, params=params)
         return self._apply(data, api_key, include_all_fields, "note")
 
     async def get_note_by_id(self, note_id: int, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
@@ -724,12 +855,7 @@ class InvoiceShelfClient:
     # =========================================================================
 
     async def list_all_recurring_invoices(self, api_key: Optional[str] = None, include_all_fields: bool = False, page: int = 0, page_size: int = 10) -> Any:
-        params = {}
-        if page_size > 0:
-            params["limit"] = str(page_size)
-            params["page"] = str(page if page and page > 0 else 1)
-        else:
-            params["limit"] = "all"
+        params = _pagination_params(page, page_size)
         data = await self.get(f"{PREFIX}/recurring-invoices", api_key, params=params or None)
         return self._apply(data, api_key, include_all_fields, "recurring_invoice")
 
@@ -792,35 +918,46 @@ class InvoiceShelfClient:
         data = await self.get(f"{PREFIX}/bootstrap", api_key)
         return self._unwrap(data)
 
-    async def search_customers_and_users(self, api_key: Optional[str] = None, search: str = "") -> Any:
+    async def search_customers_and_users(self, api_key: Optional[str] = None, search: str = "", include_all_fields: bool = False) -> Any:
         params = {"search": search} if search else None
         data = await self.get(f"{PREFIX}/search", api_key, params=params)
-        return self._unwrap(data)
+        result = self._unwrap(data)
+        if not include_all_fields and isinstance(result, dict):
+            result = dict(result)
+            if "customers" in result:
+                result["customers"] = _filter_paginator(result["customers"], COMMON_FIELDS["customer"])
+            if "users" in result:
+                result["users"] = _filter_paginator(result["users"], COMMON_FIELDS["user"])
+        return _denormalize_response(result)
 
-    async def search_users(self, api_key: Optional[str] = None, email: str = "") -> Any:
+    async def search_users(self, api_key: Optional[str] = None, email: str = "", include_all_fields: bool = False) -> Any:
         params = {"email": email} if email else None
         data = await self.get(f"{PREFIX}/search/user", api_key, params=params)
-        return self._unwrap(data)
+        result = self._unwrap(data)
+        if not include_all_fields and isinstance(result, dict) and "users" in result:
+            result = dict(result)
+            result["users"] = _filter_paginator(result["users"], COMMON_FIELDS["user"])
+        return _denormalize_response(result)
 
     async def list_all_currencies(self, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         data = await self.get(f"{PREFIX}/currencies", api_key)
         result = self._unwrap(data)
         if not include_all_fields:
-            result = _filter_fields(result, COMMON_FIELDS.get("currency", {"id", "name", "code"}))
+            result = _filter_fields(result, COMMON_FIELDS["currency"])
         return _denormalize_response(result)
 
     async def list_used_currencies(self, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         data = await self.get(f"{PREFIX}/currencies/used", api_key)
         result = self._unwrap(data)
         if not include_all_fields and isinstance(result, dict) and isinstance(result.get("currencies"), list):
-            result["currencies"] = _filter_fields(result["currencies"], {"id", "name", "code"})
+            result["currencies"] = _filter_fields(result["currencies"], COMMON_FIELDS["currency"])
         return result
 
     async def list_all_countries(self, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         data = await self.get(f"{PREFIX}/countries", api_key)
         result = self._unwrap(data)
         if not include_all_fields:
-            result = _filter_fields(result, {"id", "name", "code"})
+            result = _filter_fields(result, COMMON_FIELDS["country"])
         return _denormalize_response(result)
 
     async def list_timezones(self, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
@@ -858,25 +995,34 @@ class InvoiceShelfClient:
         data = await self.get(f"{PREFIX}/number-placeholders", api_key, params=params)
         return self._unwrap(data)
 
-    async def get_current_company(self, api_key: Optional[str] = None) -> Any:
+    async def get_current_company(self, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         data = await self.get(f"{PREFIX}/current-company", api_key)
-        return self._unwrap(data)
+        result = self._unwrap(data)
+        if not include_all_fields:
+            result = _filter_fields(result, COMMON_FIELDS["company"])
+        return _denormalize_response(result)
 
-    async def get_company_roles_by_id(self, company_id: int, api_key: Optional[str] = None) -> Any:
+    async def get_company_roles_by_id(self, company_id: int, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         data = await self.get(f"{PREFIX}/companies", api_key, keep_roles=True, convert_money=False)
         companies = self._unwrap(data)
         for company in companies if isinstance(companies, list) else []:
             if isinstance(company, dict) and str(company.get("id")) == str(company_id):
-                return {"id": company_id, "roles": company.get("roles", [])}
+                roles = company.get("roles", [])
+                if not include_all_fields:
+                    roles = _filter_fields(roles, COMMON_FIELDS["role"])
+                return _denormalize_response({"id": company_id, "roles": roles})
         return {"id": company_id, "roles": [], "error": "company not found"}
 
-    async def get_current_user_roles(self, api_key: Optional[str] = None) -> Any:
+    async def get_current_user_roles(self, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         data = await self.get(f"{PREFIX}/bootstrap", api_key, keep_roles=True, convert_money=False)
         unwrapped = self._unwrap(data)
         current_user = unwrapped.get("current_user", {}) if isinstance(unwrapped, dict) else {}
         if not isinstance(current_user, dict):
             current_user = {}
-        return {"roles": current_user.get("roles", [])}
+        roles = current_user.get("roles", [])
+        if not include_all_fields:
+            roles = _filter_fields(roles, COMMON_FIELDS["role"])
+        return _denormalize_response({"roles": roles})
 
     async def list_all_companies(self, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         data = await self.get(f"{PREFIX}/companies", api_key)
@@ -893,9 +1039,10 @@ class InvoiceShelfClient:
         return result
 
     async def get_recurring_invoice_frequency(self, api_key: Optional[str] = None, frequency: str = "", starts_at: str = "") -> Any:
-        params = {"frequency": frequency, "starts_at": _normalize_datetime(starts_at) if starts_at else starts_at}
+        wire_starts = _normalize_datetime(starts_at) if starts_at else starts_at
+        params = {"frequency": frequency, "starts_at": wire_starts}
         data = await self.get(f"{PREFIX}/recurring-invoice-frequency", api_key, params=params)
-        return self._unwrap(data)
+        return _denormalize_response(self._unwrap(data))
 
     async def get_exchange_rate(self, currency_id: int, api_key: Optional[str] = None) -> Any:
         data = await self.get(f"{PREFIX}/currencies/{currency_id}/exchange-rate", api_key)
@@ -910,7 +1057,7 @@ class InvoiceShelfClient:
         data = await self.get(f"{PREFIX}/used-currencies", api_key, params=params)
         result = self._unwrap(data)
         if not include_all_fields and isinstance(result, dict):
-            common = {"id", "name", "code"}
+            common = COMMON_FIELDS["currency"]
             for k in ("allUsedCurrencies", "activeUsedCurrencies"):
                 if isinstance(result.get(k), list):
                     result[k] = _filter_fields(result[k], common)
@@ -921,5 +1068,5 @@ class InvoiceShelfClient:
         data = await self.get(f"{PREFIX}/supported-currencies", api_key, params=params)
         result = self._unwrap(data)
         if not include_all_fields and isinstance(result, list):
-            result = _filter_fields(result, {"id", "name", "code"})
+            result = _filter_fields(result, COMMON_FIELDS["currency"])
         return result
