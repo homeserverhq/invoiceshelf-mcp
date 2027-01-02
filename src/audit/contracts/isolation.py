@@ -228,6 +228,51 @@ def multi_company_scope(sc: Scenario) -> None:
                     "get_current_company",
                     {"company_id": 999999999},
                     contains=("not accessible", "company_id"))
+    foreign_customer_name = sc.fixture("foreign-scope-create")
+    foreign_create = client.call("create_customer", {
+        "company_id": 999999999,
+        "name": foreign_customer_name,
+        "email": email_fixture(sc, "foreign-scope-create"),
+    }, inject_company=False)
+    sc.require("foreign company create_customer without currency_id returns access error",
+               foreign_create.is_error
+               and "not accessible" in foreign_create.error.lower()
+               and "unable to resolve company default currency" not in foreign_create.error.lower(),
+               f"is_error={foreign_create.is_error} error={foreign_create.error[:300]}")
+    sc.expect_error("foreign company roles refused by guard",
+                    "get_company_roles_by_id",
+                    {"company_id": 999999999},
+                    contains=("not accessible", "company_id"))
+
+    # Concurrency proof: simultaneous foreign-company requests must all fail
+    # closed (the server membership guard awaits in-flight validation).
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    barrier = threading.Barrier(6)
+
+    def _foreign_probe(_index: int) -> tuple[bool, str]:
+        probe_client = AuditClient(
+            url=client.url, token=client.token, require_token=True
+        )
+        try:
+            barrier.wait(timeout=15)
+            call = probe_client.call(
+                "get_bootstrap", {"company_id": 999999998},
+                inject_company=False,
+            )
+            return (
+                call.is_error and "not accessible" in call.error.lower(),
+                call.error,
+            )
+        finally:
+            probe_client.close()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        probe_results = list(pool.map(_foreign_probe, range(6)))
+    sc.require("concurrent foreign-company probes all fail closed",
+               all(ok for ok, _ in probe_results),
+               f"results={probe_results!r}")
 
     # Same-token create/list/get isolation across two companies.
     primary_customer = make_customer(sc, "multi-primary-customer")

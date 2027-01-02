@@ -1169,6 +1169,50 @@ async def main() -> None:
                 session, "MC6 foreign company id refused by guard", "get_current_company",
                 {"company_id": 999999999}, contains=("not accessible", "company_id"),
             )
+            foreign_create_resp = await session.call_tool("create_customer", {
+                "company_id": 999999999,
+                "name": make_name("ForeignScopeCustomer"),
+                "email": prefix_email("foreign-scope"),
+            }, inject_company=False)
+            foreign_create_err = is_error(foreign_create_resp) or ""
+            record_check(
+                "MC6a foreign company create without currency_id returns access error",
+                "create_customer",
+                bool(is_error(foreign_create_resp))
+                and "not accessible" in foreign_create_err.lower()
+                and "unable to resolve company default currency" not in foreign_create_err.lower(),
+                f"error={foreign_create_err[:240]}",
+            )
+            await run_expect_error(
+                session, "MC6b foreign company roles returns tool error",
+                "get_company_roles_by_id", {"company_id": 999999999},
+                contains=("not accessible", "company_id"),
+            )
+            probe_sessions = [MCPSession(MCP_URL, MCP_HEADERS) for _ in range(6)]
+            try:
+                for probe_session in probe_sessions:
+                    await probe_session._initialize()
+                probe_results = await asyncio.gather(*[
+                    probe_session.call_tool(
+                        "get_bootstrap", {"company_id": 999999997},
+                        inject_company=False,
+                    )
+                    for probe_session in probe_sessions
+                ], return_exceptions=True)
+            finally:
+                for probe_session in probe_sessions:
+                    await probe_session.client.aclose()
+            probe_errors = [
+                (is_error(res) if isinstance(res, dict) else f"EXC {res!r}")
+                for res in probe_results
+            ]
+            record_check(
+                "MC6c concurrent foreign company probes all fail closed",
+                "get_bootstrap",
+                all(err is not None and "not accessible" in str(err).lower()
+                    for err in probe_errors),
+                f"errors={[str(e)[:120] for e in probe_errors]}",
+            )
 
             sec_cust_name = make_name("SecondCompanyCustomer")
             sec_cust = await run_test(
@@ -1302,6 +1346,7 @@ async def main() -> None:
                 assert_fn=lambda d, _i=sec_cust_id: _assert_deleted(d, _i),
             )
 
+        pri_prec = PRIMARY_COMPANY_PRECISION if PRIMARY_COMPANY_PRECISION is not None else 2
         foreign = FOREIGN_CURRENCY_ID
         fprec = FOREIGN_CURRENCY_PRECISION if FOREIGN_CURRENCY_PRECISION is not None else 2
         if foreign is None:
@@ -1325,6 +1370,63 @@ async def main() -> None:
             )
             f_cust_id = _int_id(_dict_id(f_cust))
             _register_cleanup("customers", f_cust_id, "delete_customers_by_id")
+
+            # Customer currency change is allowed without amount/exchange_rate
+            # and preserves the remaining customer fields.
+            curr_cust = await run_test(
+                session, "PU1a create customer for currency change",
+                "create_customer", {
+                    "name": make_name("CurrencyCust"),
+                    "email": prefix_email("currency-cust"),
+                    "currency_id": str(IDS.get("currency_id")),
+                    "phone": "555-0100",
+                    "company_name": "Currency Co",
+                    "contact_name": "Currency Contact",
+                    "website": "https://currency.example.test",
+                    "prefix": "CUR",
+                    "tax_id": "TAX-CUR",
+                    "enable_portal": True,
+                },
+                assert_fn=lambda d: None if isinstance(d, dict) and d.get("id") is not None
+                else f"unexpected: {d!r}",
+            )
+            curr_cust_id = _int_id(_dict_id(curr_cust))
+            _register_cleanup("customers", curr_cust_id, "delete_customers_by_id")
+            await run_test(
+                session, "PU1b update customer currency change",
+                "update_customer",
+                {"id": curr_cust_id, "currency_id": str(foreign)},
+                assert_fn=lambda d: None if isinstance(d, dict) and d.get("id") is not None
+                else f"unexpected: {d!r}",
+            )
+            await run_test(
+                session, "PU1c customer currency change preserves fields",
+                "get_customer_by_id",
+                {"id": curr_cust_id, "include_all_fields": True},
+                assert_fn=lambda d: None if isinstance(d, dict)
+                and int(d.get("currency_id")) == foreign
+                and d.get("phone") == "555-0100"
+                and d.get("company_name") == "Currency Co"
+                and d.get("contact_name") == "Currency Contact"
+                and d.get("website") == "https://currency.example.test"
+                and d.get("prefix") == "CUR"
+                and d.get("tax_id") == "TAX-CUR"
+                and bool(d.get("enable_portal"))
+                else f"customer fields changed: {d!r}",
+            )
+            curr_cust_raw = _unwrap_backend(await _backend_json(
+                "GET", f"/api/v1/customers/{curr_cust_id}",
+                headers={"company": str(COMPANY_ID)},
+            ))
+            record_check(
+                "PU1d customer currency change persisted in raw record",
+                "update_customer",
+                isinstance(curr_cust_raw, dict)
+                and int(curr_cust_raw.get("currency_id")) == foreign
+                and curr_cust_raw.get("phone") == "555-0100"
+                and curr_cust_raw.get("company_name") == "Currency Co",
+                f"raw={curr_cust_raw!r}",
+            )
 
             # Expense partial preservation on foreign currency.
             exp_num = make_name("PartExp").upper()
@@ -1428,6 +1530,44 @@ async def main() -> None:
                 and exp_guard_raw.get("notes") == "pu-exp-notes-updated",
                 f"raw={exp_guard_raw!r}",
             )
+            exp_change_amount = round(100.1234, pri_prec)
+            await run_test(
+                session, "PU10a expense currency change to primary succeeds",
+                "update_expense", {
+                    "id": exp_id_f,
+                    "currency_id": IDS.get("currency_id"),
+                    "amount": exp_change_amount,
+                    "exchange_rate": "2",
+                },
+                assert_fn=lambda d: None if isinstance(d, dict) and d.get("id") is not None
+                else f"unexpected: {d!r}",
+            )
+            await run_test(
+                session, "PU10b expense currency change uses new precision",
+                "get_expense_by_id",
+                {"id": exp_id_f, "include_all_fields": True},
+                assert_fn=lambda d: None if isinstance(d, dict)
+                and int(d.get("currency_id")) == int(IDS.get("currency_id") or 0)
+                and abs(float(d.get("amount")) - exp_change_amount) < 1e-6
+                and d.get("notes") == "pu-exp-notes-updated"
+                and d.get("expense_number") == exp_num
+                and str(d.get("customer_id")) == str(f_cust_id)
+                else f"expense currency change mismatch: {d!r}",
+            )
+            exp_changed_raw = _unwrap_backend(await _backend_json(
+                "GET", f"/api/v1/expenses/{exp_id_f}",
+                headers={"company": str(COMPANY_ID)},
+            ))
+            record_check(
+                "PU10c expense currency change raw minor units use new precision",
+                "update_expense",
+                isinstance(exp_changed_raw, dict)
+                and int(exp_changed_raw.get("currency_id")) == int(IDS.get("currency_id") or 0)
+                and int(exp_changed_raw.get("amount")) == int(round(exp_change_amount * 10 ** pri_prec))
+                and exp_changed_raw.get("notes") == "pu-exp-notes-updated"
+                and exp_changed_raw.get("expense_number") == exp_num,
+                f"raw={exp_changed_raw!r}",
+            )
 
             # Payment partial preservation on foreign currency.
             pay_num = make_name("PartPay").upper()
@@ -1498,23 +1638,55 @@ async def main() -> None:
                 else f"payment fields changed: {d!r}",
             )
             _ = pay_after2
+            pay_eq_amount = round(6.5432109, fprec)
+            await run_test(
+                session, "PU17a payment explicit same-currency edit allowed",
+                "update_payment", {
+                    "id": pay_id_f, "currency_id": str(foreign),
+                    "amount": pay_eq_amount, "notes": "pu-pay-notes-equal",
+                },
+                assert_fn=lambda d: None if isinstance(d, dict) and d.get("id") is not None
+                else f"unexpected: {d!r}",
+            )
+            pay_eq_row = await run_test(
+                session, "PU17b payment same-currency edit preserves precision",
+                "get_payment_by_id",
+                {"id": pay_id_f, "include_all_fields": True},
+                assert_fn=lambda d: None if isinstance(d, dict)
+                and int(d.get("currency_id")) == foreign
+                and abs(float(d.get("amount")) - pay_eq_amount) < 1e-9
+                and abs(float(d.get("exchange_rate")) - 1.5) < 1e-9
+                and d.get("notes") == "pu-pay-notes-equal"
+                else f"payment fields changed: {d!r}",
+            )
+            _ = pay_eq_row
             await run_expect_error(
-                session, "PU17 payment currency change requires amount+rate",
+                session, "PU17 payment explicit currency change rejected (derived currency)",
+                "update_payment",
+                {"id": pay_id_f, "currency_id": str(IDS.get("currency_id")),
+                 "amount": 50.0, "exchange_rate": "2"},
+                contains=("derived from the customer's currency",
+                          "customer's currency"),
+            )
+            await run_expect_error(
+                session, "PU17c payment currency change without amount/rate rejected (derived currency)",
                 "update_payment",
                 {"id": pay_id_f, "currency_id": str(IDS.get("currency_id"))},
-                contains=("requires explicit amount and exchange_rate",),
+                contains=("derived from the customer's currency",
+                          "customer's currency"),
             )
             pay_guard_raw = _unwrap_backend(await _backend_json(
                 "GET", f"/api/v1/payments/{pay_id_f}",
                 headers={"company": str(COMPANY_ID)},
             ))
             record_check(
-                "PU18 payment currency guard made zero PUT calls",
+                "PU18 payment currency-change rejection made zero PUT calls and kept record unchanged",
                 "update_payment",
                 isinstance(pay_guard_raw, dict)
                 and int(pay_guard_raw.get("currency_id")) == foreign
-                and int(pay_guard_raw.get("amount")) == int(round(f_pay_amount2 * 10 ** fprec))
-                and pay_guard_raw.get("notes") == "pu-pay-notes-updated",
+                and int(pay_guard_raw.get("amount")) == int(round(pay_eq_amount * 10 ** fprec))
+                and abs(float(pay_guard_raw.get("exchange_rate")) - 1.5) < 1e-9
+                and pay_guard_raw.get("notes") == "pu-pay-notes-equal",
                 f"raw={pay_guard_raw!r}",
             )
 
@@ -1575,23 +1747,34 @@ async def main() -> None:
                 f"raw={str(inv_raw)[:500]}",
             )
             await run_expect_error(
-                session, "PU23 invoice currency change requires total+rate",
+                session, "PU23 invoice explicit currency change rejected (derived currency)",
+                "update_invoice",
+                {"id": inv_id_f, "currency_id": str(IDS.get("currency_id")),
+                 "total": 50.0, "exchange_rate": "2"},
+                contains=("derived from the customer's currency",
+                          "customer's currency"),
+            )
+            await run_expect_error(
+                session, "PU23b invoice currency change without total/rate rejected (derived currency)",
                 "update_invoice",
                 {"id": inv_id_f, "currency_id": str(IDS.get("currency_id"))},
-                contains=("requires explicit total and exchange_rate",),
+                contains=("derived from the customer's currency",
+                          "customer's currency"),
             )
             inv_guard_raw = _unwrap_backend(await _backend_json(
                 "GET", f"/api/v1/invoices/{inv_id_f}",
                 headers={"company": str(COMPANY_ID)},
             ))
             record_check(
-                "PU24 invoice currency guard made zero PUT calls",
+                "PU24 invoice currency-change rejection made zero PUT calls and kept record unchanged",
                 "update_invoice",
                 isinstance(inv_guard_raw, dict)
                 and int(inv_guard_raw.get("currency_id")) == foreign
                 and abs(float(inv_guard_raw.get("exchange_rate")) - 1.5) < 1e-9
-                and inv_guard_raw.get("notes") == "pu-inv-notes-updated",
-                f"raw={str(inv_guard_raw)[:400]}",
+                and inv_guard_raw.get("notes") == "pu-inv-notes-updated"
+                and inv_guard_raw.get("total") == inv_raw.get("total")
+                and inv_guard_raw.get("exchange_rate") == inv_raw.get("exchange_rate"),
+                f"before={str(inv_raw)[:200]} raw={str(inv_guard_raw)[:400]}",
             )
 
             est_row = await run_test(
@@ -1633,11 +1816,40 @@ async def main() -> None:
                 else f"estimate fields changed: {str(d)[:400]}",
             )
             _ = est_after
+            est_raw_before = _unwrap_backend(await _backend_json(
+                "GET", f"/api/v1/estimates/{est_id_f}",
+                headers={"company": str(COMPANY_ID)},
+            ))
             await run_expect_error(
-                session, "PU28 estimate currency change requires total+rate",
+                session, "PU28 estimate explicit currency change rejected (derived currency)",
+                "update_estimate",
+                {"id": est_id_f, "currency_id": str(IDS.get("currency_id")),
+                 "total": 50.0, "exchange_rate": "2"},
+                contains=("derived from the customer's currency",
+                          "customer's currency"),
+            )
+            await run_expect_error(
+                session, "PU28b estimate currency change without total/rate rejected (derived currency)",
                 "update_estimate",
                 {"id": est_id_f, "currency_id": str(IDS.get("currency_id"))},
-                contains=("requires explicit total and exchange_rate",),
+                contains=("derived from the customer's currency",
+                          "customer's currency"),
+            )
+            est_guard_raw = _unwrap_backend(await _backend_json(
+                "GET", f"/api/v1/estimates/{est_id_f}",
+                headers={"company": str(COMPANY_ID)},
+            ))
+            record_check(
+                "PU28c estimate currency-change rejection made zero PUT calls and kept record unchanged",
+                "update_estimate",
+                isinstance(est_guard_raw, dict)
+                and int(est_guard_raw.get("currency_id")
+                        or (est_guard_raw.get("currency") or {}).get("id") or 0) == foreign
+                and abs(float(est_guard_raw.get("exchange_rate")) - 1.5) < 1e-9
+                and est_guard_raw.get("notes") == "pu-est-notes-updated"
+                and est_guard_raw.get("total") == est_raw_before.get("total")
+                and est_guard_raw.get("exchange_rate") == est_raw_before.get("exchange_rate"),
+                f"before={str(est_raw_before)[:200]} raw={str(est_guard_raw)[:400]}",
             )
 
             rec_row = await run_test(
@@ -1683,11 +1895,40 @@ async def main() -> None:
                 else f"recurring fields changed: {str(d)[:400]}",
             )
             _ = rec_after
+            rec_raw_before = _unwrap_backend(await _backend_json(
+                "GET", f"/api/v1/recurring-invoices/{rec_id_f}",
+                headers={"company": str(COMPANY_ID)},
+            ))
             await run_expect_error(
-                session, "PU32 recurring currency change requires total+rate",
+                session, "PU32 recurring explicit currency change rejected (derived currency)",
+                "update_recurring_invoice",
+                {"id": rec_id_f, "currency_id": str(IDS.get("currency_id")),
+                 "total": 50.0, "exchange_rate": "2"},
+                contains=("derived from the customer's currency",
+                          "customer's currency"),
+            )
+            await run_expect_error(
+                session, "PU32b recurring currency change without total/rate rejected (derived currency)",
                 "update_recurring_invoice",
                 {"id": rec_id_f, "currency_id": str(IDS.get("currency_id"))},
-                contains=("requires explicit total and exchange_rate",),
+                contains=("derived from the customer's currency",
+                          "customer's currency"),
+            )
+            rec_guard_raw = _unwrap_backend(await _backend_json(
+                "GET", f"/api/v1/recurring-invoices/{rec_id_f}",
+                headers={"company": str(COMPANY_ID)},
+            ))
+            record_check(
+                "PU32c recurring currency-change rejection made zero PUT calls and kept record unchanged",
+                "update_recurring_invoice",
+                isinstance(rec_guard_raw, dict)
+                and int(rec_guard_raw.get("currency_id")
+                        or (rec_guard_raw.get("currency") or {}).get("id") or 0) == foreign
+                and abs(float(rec_guard_raw.get("exchange_rate")) - 1.5) < 1e-9
+                and rec_guard_raw.get("notes") == "pu-rec-notes-updated"
+                and rec_guard_raw.get("total") == rec_raw_before.get("total")
+                and rec_guard_raw.get("exchange_rate") == rec_raw_before.get("exchange_rate"),
+                f"before={str(rec_raw_before)[:200]} raw={str(rec_guard_raw)[:400]}",
             )
 
         log("\n=== Phase 3: Invoices, Estimates & Recurring (nested models) ===")

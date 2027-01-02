@@ -1,3 +1,4 @@
+import asyncio
 import copy
 import datetime as dt
 import os
@@ -363,7 +364,7 @@ class InvoiceShelfClient:
         self._currencies_by_id: dict[tuple[str, Optional[int]], dict[int, dict]] = {}
         self._bootstrap_cache: dict[tuple[str, Optional[int]], dict[str, Any]] = {}
         self._membership_cache: dict[tuple[str, int], bool] = {}
-        self._membership_inflight: set[tuple[str, int]] = set()
+        self._membership_inflight: dict[tuple[str, int], asyncio.Future] = {}
 
     def _state_key(self, api_key: Optional[str] = None) -> tuple[str, Optional[int]]:
         return (api_key or "", _current_company_id.get())
@@ -386,9 +387,25 @@ class InvoiceShelfClient:
             raise ValueError(
                 f"company_id {company_id} is not accessible for the authenticated user"
             )
-        if key in self._membership_inflight:
-            return
-        self._membership_inflight.add(key)
+        loop = asyncio.get_running_loop()
+        inflight = self._membership_inflight.get(key)
+        if inflight is not None and (
+            inflight.done() or inflight.get_loop() is not loop
+        ):
+            inflight = None
+        if inflight is not None:
+            # Await the same validation result; never allow a concurrent caller
+            # to bypass a membership check that is still in flight.
+            result = await asyncio.shield(inflight)
+            if isinstance(result, BaseException):
+                raise result
+            if result is True:
+                return
+            raise ValueError(
+                f"company_id {company_id} is not accessible for the authenticated user"
+            )
+        future: asyncio.Future = loop.create_future()
+        self._membership_inflight[key] = future
         try:
             data = await self.get(
                 f"{PREFIX}/companies", api_key, convert_money=False,
@@ -403,13 +420,31 @@ class InvoiceShelfClient:
                     except (TypeError, ValueError):
                         continue
             ok = company_id in ids
-        finally:
-            self._membership_inflight.discard(key)
-        self._membership_cache[key] = ok
-        if not ok:
-            raise ValueError(
-                f"company_id {company_id} is not accessible for the authenticated user"
+        except asyncio.CancelledError:
+            err = RuntimeError(
+                f"company_id {company_id} membership validation was cancelled"
             )
+            if not future.done():
+                future.set_result(err)
+            raise
+        except BaseException as exc:
+            if not future.done():
+                future.set_result(exc)
+            raise
+        finally:
+            if self._membership_inflight.get(key) is future:
+                del self._membership_inflight[key]
+        self._membership_cache[key] = ok
+        if ok:
+            if not future.done():
+                future.set_result(True)
+            return
+        err = ValueError(
+            f"company_id {company_id} is not accessible for the authenticated user"
+        )
+        if not future.done():
+            future.set_result(err)
+        raise err
 
     async def request(self, method: str, path: str, api_key: Optional[str] = None, keep_roles: bool = False, convert_money: bool = True, rewrite_urls: bool = True, **kwargs: Any) -> Any:
         url = f"{self.base_url}{path}"
@@ -539,19 +574,22 @@ class InvoiceShelfClient:
         cached = self._bootstrap_cache.get(key)
         if cached is not None:
             return cached
-        state: dict[str, Any] = {"precision": 2, "currency_id": None}
-        try:
-            data = await self.get(
-                f"{PREFIX}/bootstrap", api_key, convert_money=False,
-                rewrite_urls=False,
-            )
-            unwrapped = self._unwrap(data)
-            ccc = (unwrapped or {}).get("current_company_currency") or {}
-            precision = int(ccc.get("precision", 2)) if ccc.get("precision") is not None else 2
-            currency_id = int(ccc["id"]) if ccc.get("id") is not None else None
-            state = {"precision": precision, "currency_id": currency_id}
-        except Exception:
-            state = {"precision": 2, "currency_id": None}
+        # Propagate membership/authorization/HTTP failures instead of caching a
+        # default precision; never negatively cache bootstrap state.
+        data = await self.get(
+            f"{PREFIX}/bootstrap", api_key, convert_money=False,
+            rewrite_urls=False,
+        )
+        unwrapped = self._unwrap(data)
+        ccc = (
+            (unwrapped or {}).get("current_company_currency")
+            if isinstance(unwrapped, dict) else None
+        )
+        if not isinstance(ccc, dict):
+            ccc = {}
+        precision = int(ccc.get("precision", 2)) if ccc.get("precision") is not None else 2
+        currency_id = int(ccc["id"]) if ccc.get("id") is not None else None
+        state = {"precision": precision, "currency_id": currency_id}
         self._bootstrap_cache[key] = state
         return state
 
@@ -691,6 +729,7 @@ class InvoiceShelfClient:
         include_all_fields: bool,
         resource_key: str,
         currency_change_requires: tuple[str, ...] = ("amount", "exchange_rate"),
+        derived_currency: bool = False,
     ) -> Any:
         """Read raw current record (minor units), preserve all editable fields,
         overlay supplied changes (converted once from display units), and PUT.
@@ -714,12 +753,29 @@ class InvoiceShelfClient:
 
         supplied = dict(payload)
         supplied_currency = supplied.get("currency_id")
-        if supplied_currency not in (None, "") and raw_currency_int is not None:
+        supplied_currency_int: Optional[int] = None
+        if supplied_currency not in (None, ""):
             try:
                 supplied_currency_int = int(supplied_currency)
             except (TypeError, ValueError):
                 supplied_currency_int = None
-            if supplied_currency_int is not None and supplied_currency_int != raw_currency_int:
+            if (
+                derived_currency
+                and supplied_currency_int is not None
+                and supplied_currency_int != raw_currency_int
+            ):
+                raise ValueError(
+                    f"Changing {resource_key} currency_id from {raw_currency_int} "
+                    f"to {supplied_currency_int} is not supported: "
+                    f"{resource_key} currency is derived from the customer's "
+                    f"currency (update the customer's currency_id instead); "
+                    f"no update was sent"
+                )
+            if (
+                raw_currency_int is not None
+                and supplied_currency_int is not None
+                and supplied_currency_int != raw_currency_int
+            ):
                 missing = [
                     key for key in currency_change_requires
                     if supplied.get(key) in (None, "")
@@ -774,7 +830,14 @@ class InvoiceShelfClient:
         await self._ensure_currencies(api_key)
         state = await self._get_company_state(api_key)
         currencies = self._currencies_by_id.get(self._state_key(api_key), {})
-        target_currency = supplied_currency if supplied_currency not in (None, "") else raw_currency_int
+        if derived_currency:
+            target_currency = raw_currency_int
+        else:
+            target_currency = (
+                supplied_currency
+                if supplied_currency not in (None, "")
+                else raw_currency_int
+            )
         target_precision = (
             self._get_precision(target_currency, currencies, int(state.get("precision", 2)))
             if target_currency is not None
@@ -815,7 +878,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "customer")
 
     async def update_customer(self, customer_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        return await self._put_preserving(f"{PREFIX}/customers/{customer_id}", payload, api_key, include_all_fields, "customer")
+        return await self._put_preserving(f"{PREFIX}/customers/{customer_id}", payload, api_key, include_all_fields, "customer", currency_change_requires=())
 
     async def delete_customers(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/customers/delete", api_key, json={"ids": ids})
@@ -917,7 +980,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "invoice")
 
     async def update_invoice(self, invoice_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        return await self._put_preserving(f"{PREFIX}/invoices/{invoice_id}", payload, api_key, include_all_fields, "invoice", ("total", "exchange_rate"))
+        return await self._put_preserving(f"{PREFIX}/invoices/{invoice_id}", payload, api_key, include_all_fields, "invoice", ("total", "exchange_rate"), derived_currency=True)
 
     async def delete_invoices(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/invoices/delete", api_key, json={"ids": ids})
@@ -964,7 +1027,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "estimate")
 
     async def update_estimate(self, estimate_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        return await self._put_preserving(f"{PREFIX}/estimates/{estimate_id}", payload, api_key, include_all_fields, "estimate", ("total", "exchange_rate"))
+        return await self._put_preserving(f"{PREFIX}/estimates/{estimate_id}", payload, api_key, include_all_fields, "estimate", ("total", "exchange_rate"), derived_currency=True)
 
     async def delete_estimates(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/estimates/delete", api_key, json={"ids": ids})
@@ -1064,7 +1127,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "payment")
 
     async def update_payment(self, payment_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        return await self._put_preserving(f"{PREFIX}/payments/{payment_id}", payload, api_key, include_all_fields, "payment")
+        return await self._put_preserving(f"{PREFIX}/payments/{payment_id}", payload, api_key, include_all_fields, "payment", derived_currency=True)
 
     async def delete_payments(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/payments/delete", api_key, json={"ids": ids})
@@ -1212,7 +1275,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "recurring_invoice")
 
     async def update_recurring_invoice(self, ri_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        return await self._put_preserving(f"{PREFIX}/recurring-invoices/{ri_id}", payload, api_key, include_all_fields, "recurring_invoice", ("total", "exchange_rate"))
+        return await self._put_preserving(f"{PREFIX}/recurring-invoices/{ri_id}", payload, api_key, include_all_fields, "recurring_invoice", ("total", "exchange_rate"), derived_currency=True)
 
     async def delete_recurring_invoices(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/recurring-invoices/delete", api_key, json={"ids": ids})
@@ -1345,6 +1408,8 @@ class InvoiceShelfClient:
         return _denormalize_response(result)
 
     async def get_company_roles_by_id(self, company_id: int, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
+        target_id = int(company_id)
+        await self._validate_company_access(api_key, target_id)
         data = await self.get(f"{PREFIX}/companies", api_key, keep_roles=True, convert_money=False)
         companies = self._unwrap(data)
         for company in companies if isinstance(companies, list) else []:
@@ -1353,7 +1418,9 @@ class InvoiceShelfClient:
                 if not include_all_fields:
                     roles = _filter_fields(roles, COMMON_FIELDS["role"])
                 return _denormalize_response({"id": company_id, "roles": roles})
-        return {"id": company_id, "roles": [], "error": "company not found"}
+        raise ValueError(
+            f"company_id {company_id} is not accessible for the authenticated user"
+        )
 
     async def get_current_user_roles(self, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         data = await self.get(f"{PREFIX}/bootstrap", api_key, keep_roles=True, convert_money=False)

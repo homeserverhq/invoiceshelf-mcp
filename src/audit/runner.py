@@ -374,14 +374,22 @@ def main(argv: list[str] | None = None) -> int:
             "company header; currency/bootstrap caches are keyed by "
             "(api_key, company_id); missing company_id without "
             "INVOICESHELF_DEFAULT_COMPANY_ID returns a tool error before any backend "
-            "call, and inaccessible company ids are refused by the client membership "
-            "guard. A second company with a distinct default currency precision "
-            "exercises same-token isolation and per-company money conversion.",
+            "call (schema-optional + runtime-required per spec v2.34), and "
+            "inaccessible company ids are refused by the client membership guard "
+            "which awaits in-flight validation (no concurrency bypass) and propagates "
+            "guard/bootstrap errors without negative caching; "
+            "get_company_roles_by_id refuses foreign ids with a tool error. A second "
+            "company with a distinct default currency precision exercises same-token "
+            "isolation and per-company money conversion.",
             "Partial updates: PUT tools read the raw record with convert_money=False, "
             "preserve all editable fields in raw minor units, overlay converted "
             "supplied changes, and reject currency changes without explicit monetary "
-            "value + exchange_rate. GET-to-PUT race (no PATCH/optimistic lock) is a "
-            "residual backend limitation.",
+            "value + exchange_rate. Backend-derived currency tools (payment, invoice, "
+            "estimate, recurring_invoice) reject explicit currency_id changes with a "
+            "clear tool error and zero PUT calls (currency follows the customer); "
+            "update_customer may change currency without amount/exchange_rate. "
+            "GET-to-PUT race (no PATCH/optimistic lock) is a residual backend "
+            "limitation.",
         ],
     }
     write_markdown(run, live_tools, args.report, metadata,

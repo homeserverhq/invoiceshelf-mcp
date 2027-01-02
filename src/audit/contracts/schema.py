@@ -289,6 +289,9 @@ def metadata_checks(sc: Scenario) -> None:
     check("include_all_fields docstring wording is exact (source AST)",
           not problems, f"problems: {problems[:20]}")
 
+    # Spec v2.34: company_id is schema-optional + runtime-required unless
+    # INVOICESHELF_DEFAULT_COMPANY_ID is set; only get_company_roles_by_id owns
+    # a statically required company_id argument.
     exempt_company = {"check_server_status", "list_all_companies"}
     missing_company: list[str] = []
     bad_company_desc: list[str] = []
@@ -304,7 +307,8 @@ def metadata_checks(sc: Scenario) -> None:
         desc = str((props.get("company_id") or {}).get("description") or "").strip()
         if not desc:
             bad_company_desc.append(f"{name}:missing-description")
-    check("every company-scoped tool exposes company_id in schema",
+    check("every company-scoped tool exposes company_id in schema "
+          "(schema-optional; runtime-required unless default env)",
           not missing_company, f"missing: {missing_company[:30]}")
     check("company_id schema carries a clear description",
           not bad_company_desc, f"bad: {bad_company_desc[:30]}")
