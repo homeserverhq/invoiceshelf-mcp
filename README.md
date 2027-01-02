@@ -16,12 +16,12 @@ and relationship management.
   the authenticated user's permissions.
 - **📊 Full InvoiceShelf Coverage** — 109 tools mapped to InvoiceShelf
   API endpoints across 14 resource domains.
-- **⚡ TOON Optimization** — All list responses are automatically compressed
+- **⚡ TOON Optimization** — Bulk list responses are automatically compressed
   using TOON (Token-Optimized Object Notation) to reduce token consumption
   and maximize context window efficiency.
 - **🚀 Efficient Gets** — GET responses return only commonly used fields by
   default. Full objects are available via an `include_all_fields` flag.
-- **🧪 Comprehensive Testing** — 183+ automated tests covering all tool
+- **🧪 Comprehensive Testing** — 184+ automated tests covering all tool
   domains, run via the test runner pipeline.
 - **🏷️ Tool Annotations** — All tools expose standard MCP ToolAnnotations hints (readOnlyHint, destructiveHint, idempotentHint, openWorldHint). The tags field carries grouping metadata (basic/primary/advanced + invoiceshelf).
 
@@ -45,7 +45,6 @@ and relationship management.
 3. Run the server:
     ```bash
     export INVOICESHELF_BASE_URL=http://localhost:8080
-    export INVOICESHELF_PUBLIC_URL=https://invoiceshelf.example.com
     export MCP_SERVER_PORT=80
     python -m src.main
     ```

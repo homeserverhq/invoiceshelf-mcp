@@ -708,11 +708,35 @@ async def main() -> None:
             session, "B1 get deleted customer", "get_customer_by_id",
             {"id": cycle_customer_id},
         )
+        roles_default = await run_test(
+            session, "B1 get customer roles default", "get_customer_roles_by_id",
+            {"id": customer_id, "include_all_fields": False},
+            assert_fn=lambda d: None if isinstance(d, dict)
+            and isinstance(d.get("roles"), list) and bool(d["roles"])
+            and all(
+                isinstance(r, dict) and set(r) <= {"id", "name", "title"}
+                for r in d["roles"]
+            )
+            else f"unexpected default roles response: {d!r}",
+        )
+        default_roles = (
+            roles_default.get("roles") if isinstance(roles_default, dict) else []
+        ) or []
         await run_test(
-            session, "B1 get customer roles", "get_customer_roles_by_id",
+            session, "B1 get customer roles full", "get_customer_roles_by_id",
             {"id": customer_id, "include_all_fields": True},
-            assert_fn=lambda d: None if isinstance(d, dict) and isinstance(d.get("roles"), list)
-            else f"unexpected roles response: {d!r}",
+            assert_fn=lambda d: None if isinstance(d, dict)
+            and isinstance(d.get("roles"), list) and bool(d["roles"])
+            and all(
+                isinstance(r, dict)
+                and str(r.get("id")) in {str(x.get("id")) for x in default_roles}
+                and set(r) > set(
+                    next(x for x in default_roles
+                         if str(x.get("id")) == str(r.get("id")))
+                )
+                for r in d["roles"]
+            )
+            else f"unexpected full roles response: {d!r} default={default_roles!r}",
         )
         await run_test(
             session, "B1 get customer stats", "get_customer_stats",
@@ -1140,6 +1164,7 @@ async def main() -> None:
                 "taxes": [{"tax_type_id": tax_id, "name": "Fixture VAT",
                            "percent": 10.0, "amount": 1.0}],
                 "exchange_rate": "1",
+                "notes": make_name("RecNote"),
             },
             assert_fn=lambda d: None if isinstance(d, dict) and d.get("id") is not None
             else f"unexpected create recurring: {d!r}",
@@ -1267,15 +1292,50 @@ async def main() -> None:
             ("expense", "expenses", "list_all_expenses", {"page_size": 0},
              "id", "expense_number", "delete_expenses_by_id"),
             ("recurring_invoice", "recurring_invoices",
-             "list_all_recurring_invoices", {"page_size": 0},
-             "id", "status", "delete_recurring_invoices_by_id"),
+             "list_all_recurring_invoices",
+             {"page_size": 0, "include_all_fields": True},
+             "id", "notes", "delete_recurring_invoices_by_id"),
         ]
         scan_errors = 0
         total_leaks = 0
         for entity_type, resource, list_tool, list_params, id_key, name_key, delete_tool in LEAK_SCAN_CONFIG:
             exercised_tools.add(list_tool)
+            err = None
+            items = []
             try:
-                result = await session.call_tool(list_tool, list_params or {})
+                if list_tool == "list_all_notes":
+                    page_no = 1
+                    while page_no <= 500:
+                        result = await session.call_tool(
+                            list_tool, {"page": page_no, "page_size": 100})
+                        err = is_error(result)
+                        if err:
+                            break
+                        page_items = get_list_items(extract_content(result))
+                        items.extend(page_items)
+                        if len(page_items) < 100:
+                            break
+                        page_no += 1
+                else:
+                    result = await session.call_tool(list_tool, list_params or {})
+                    err = is_error(result)
+                    if not err:
+                        items = get_list_items(extract_content(result))
+                        if list_tool == "list_all_recurring_invoices":
+                            enriched = []
+                            for item in items:
+                                if isinstance(item, dict) and item.get("id") is not None:
+                                    full_result = await session.call_tool(
+                                        "get_recurring_invoice_by_id",
+                                        {"id": item["id"], "include_all_fields": True})
+                                    full_data = (
+                                        None if is_error(full_result)
+                                        else extract_content(full_result)
+                                    )
+                                    if isinstance(full_data, dict):
+                                        item = {**item, **full_data}
+                                enriched.append(item)
+                            items = enriched
             except Exception as exc:
                 scan_errors += 1
                 results.append({
@@ -1284,7 +1344,6 @@ async def main() -> None:
                 })
                 log(f"  FAIL LEAK {entity_type} scan: {type(exc).__name__}: {exc}")
                 continue
-            err = is_error(result)
             if err:
                 scan_errors += 1
                 results.append({
@@ -1293,7 +1352,6 @@ async def main() -> None:
                 })
                 log(f"  FAIL LEAK {entity_type} scan: {err[:240]}")
                 continue
-            items = get_list_items(extract_content(result))
             known_ids = CREATED_IDS.get(resource, set())
             for item in items:
                 if not isinstance(item, dict):

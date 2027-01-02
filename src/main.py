@@ -1913,13 +1913,15 @@ async def delete_tax_type_by_id(id: int, ctx: Context = None) -> dict[str, Any]:
 @mcp.tool(
     tags={"basic", "invoiceshelf"}, annotations=ToolAnnotations(title="List All Notes", readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 )
-async def list_all_notes(include_all_fields: bool = False, ctx: Context = None) -> dict[str, Any]:
+async def list_all_notes(include_all_fields: bool = False, page: int = 0, page_size: int = 10, ctx: Context = None) -> dict[str, Any]:
     """List all note records.
 
     Args:
         include_all_fields: Default False (common fields only). Set True for all fields.
+        page: Page number, >= 0; 0 uses the server default.
+        page_size: Records per page, 0 returns all, 1-500 (Default: 10).
     """
-    data = await get_client().list_all_notes(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False)
+    data = await get_client().list_all_notes(get_user_token(), include_all_fields=include_all_fields if ALLOW_ALL_AGGREGATE else False, page=page, page_size=page_size)
     return {"items": json_to_toon(data)}
 
 @mcp.tool(

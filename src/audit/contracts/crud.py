@@ -151,9 +151,43 @@ def customers_lifecycle(sc: Scenario) -> None:
                             {"id": cid, "include_all_fields": False})
     roles_full = sc.call("customer roles full", "get_customer_roles_by_id",
                          {"id": cid, "include_all_fields": True})
+    role_defaults = (
+        roles_default.data.get("roles")
+        if isinstance(roles_default.data, dict) else None
+    )
+    role_fulls = (
+        roles_full.data.get("roles")
+        if isinstance(roles_full.data, dict) else None
+    )
     sc.require("customer roles endpoint returns list",
-               isinstance(roles_default.data, dict)
-               and isinstance(roles_full.data, dict))
+               isinstance(role_defaults, list) and isinstance(role_fulls, list),
+               f"default={roles_default.data!r} full={roles_full.data!r}")
+    default_role_dicts = [r for r in role_defaults or [] if isinstance(r, dict)]
+    full_role_dicts = [r for r in role_fulls or [] if isinstance(r, dict)]
+    full_by_id = {str(r.get("id")): r for r in full_role_dicts}
+    sc.require("customer roles default projection common only",
+               bool(default_role_dicts)
+               and len(default_role_dicts) == len(role_defaults or [])
+               and all(set(r) <= {"id", "name", "title"} for r in default_role_dicts),
+               f"default roles={role_defaults!r}")
+    sc.require("customer roles default subset of full",
+               bool(default_role_dicts)
+               and len(full_by_id) == len(full_role_dicts)
+               and all(
+                   str(r.get("id")) in full_by_id
+                   and set(r) <= set(full_by_id[str(r.get("id"))])
+                   for r in default_role_dicts
+               ),
+               f"default={default_role_dicts!r} full={full_role_dicts!r}")
+    sc.require("customer roles full expands role fields",
+               bool(default_role_dicts)
+               and bool(full_role_dicts)
+               and any(
+                   bool(set(full_by_id[str(r.get("id"))]) - set(r))
+                   for r in default_role_dicts
+                   if str(r.get("id")) in full_by_id
+               ),
+               f"default={default_role_dicts!r} full={full_role_dicts!r}")
     stats_default = sc.call("customer stats default", "get_customer_stats",
                             {"id": cid, "include_all_fields": False})
     stats_full = sc.call("customer stats full", "get_customer_stats",

@@ -486,7 +486,15 @@ class InvoiceShelfClient:
     async def get_customer_roles_by_id(self, customer_id: int, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
         data = await self.get(f"{PREFIX}/customers/{customer_id}", api_key, keep_roles=True, convert_money=False)
         unwrapped = self._unwrap(data)
-        roles = unwrapped.get("roles", []) if isinstance(unwrapped, dict) else []
+        roles = []
+        if isinstance(unwrapped, dict):
+            top_level = unwrapped.get("roles")
+            if isinstance(top_level, list) and top_level:
+                roles = top_level
+            else:
+                company = unwrapped.get("company")
+                if isinstance(company, dict) and isinstance(company.get("roles"), list):
+                    roles = company["roles"]
         if not include_all_fields:
             roles = _filter_fields(roles, COMMON_FIELDS["role"])
         return _denormalize_response({"roles": roles})
@@ -795,8 +803,36 @@ class InvoiceShelfClient:
     # Notes
     # =========================================================================
 
-    async def list_all_notes(self, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.get(f"{PREFIX}/notes", api_key)
+    async def list_all_notes(self, api_key: Optional[str] = None, include_all_fields: bool = False, page: int = 0, page_size: int = 10) -> Any:
+        _pagination_params(page, page_size)
+        if page_size == 0:
+            items: list[Any] = []
+            page_no = 1
+            while page_no <= 500:
+                raw = await self.get(
+                    f"{PREFIX}/notes", api_key,
+                    params={"limit": 100, "page": page_no},
+                )
+                page_items = self._unwrap(raw)
+                if not isinstance(page_items, list):
+                    page_items = []
+                items.extend(page_items)
+                meta = raw.get("meta") if isinstance(raw, dict) else None
+                last_page = meta.get("last_page") if isinstance(meta, dict) else None
+                if not page_items:
+                    break
+                if isinstance(last_page, int):
+                    if page_no >= last_page:
+                        break
+                elif len(page_items) < 100:
+                    break
+                page_no += 1
+            result = items
+            if not include_all_fields:
+                result = _filter_fields(result, COMMON_FIELDS["note"])
+            return _denormalize_response(result)
+        params = _pagination_params(page, page_size)
+        data = await self.get(f"{PREFIX}/notes", api_key, params=params)
         return self._apply(data, api_key, include_all_fields, "note")
 
     async def get_note_by_id(self, note_id: int, api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:

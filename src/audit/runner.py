@@ -127,7 +127,14 @@ def _residue(run: Run, adapter: InvoiceShelfAdapter) -> None:
             f"{resource} pre-existing records preserved", "",
             status, row_detail,
         )
-    if not scan_errors and total_residue == 0:
+    deleted_present = report.get("deleted_present") or {}
+    missing_pre_existing = report.get("missing_pre_existing") or {}
+    if (
+        not scan_errors
+        and total_residue == 0
+        and not deleted_present
+        and not missing_pre_existing
+    ):
         run.record(
             "residue", "residue_summary",
             "no fixture residue (clean leak scan)", "", "PASS",
