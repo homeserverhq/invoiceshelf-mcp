@@ -80,8 +80,7 @@ The MCP server serves at `http://invoiceshelf-mcp:80/mcp`
   consumption by 30-60%.
 - **📝 Required Fields & Defaults** — Each `create_*` tool requires specific
   key fields (e.g. `name` for resources). All other fields default to
-  empty strings or reasonable values. The owner/user assignment field is
-  automatically set to the authenticated user for most resources.
+  empty strings or reasonable values.
 
 ## 🛠️ API Tool Mapping
 
