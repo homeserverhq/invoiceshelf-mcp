@@ -19,21 +19,21 @@ and relationship management.
 - **⚡ TOON Optimization** — All list responses are automatically compressed
   using TOON (Token-Optimized Object Notation) to reduce token consumption
   and maximize context window efficiency.
-- **⚡ Efficient Gets** — GET responses return only commonly used fields by
+- **🚀 Efficient Gets** — GET responses return only commonly used fields by
   default. Full objects are available via an `include_all_fields` flag.
-- **🧪 Comprehensive Testing** — 208 automated tests covering all tool
+- **🧪 Comprehensive Testing** — 183+ automated tests covering all tool
   domains, run via the test runner pipeline.
-- 🏷️ Tool Annotations — All tools expose standard MCP ToolAnnotations hints (readOnlyHint, destructiveHint, idempotentHint, openWorldHint). The tags field carries grouping metadata (basic/primary/advanced + invoiceshelf).
+- **🏷️ Tool Annotations** — All tools expose standard MCP ToolAnnotations hints (readOnlyHint, destructiveHint, idempotentHint, openWorldHint). The tags field carries grouping metadata (basic/primary/advanced + invoiceshelf).
 
 ## 🔧 Environment Variables
 
 | Variable | Required | Description |
 |----------|----------|-------------|
 | `INVOICESHELF_BASE_URL` | Yes | Docker-internal URL of the InvoiceShelf API |
+| `INVOICESHELF_PUBLIC_URL` | No | External client-facing URL of your InvoiceShelf instance (e.g. `https://invoiceshelf.example.com`). When set, certain tools apply this base URL to the response. Falls back to `INVOICESHELF_BASE_URL` if unset. |
 | `MCP_SERVER_PORT` | Yes | Port number the MCP server listens on |
 | `ALLOW_ALL_AGGREGATE` | No | When `true`, aggregate listing tools honor the `include_all_fields` parameter. When `false` (default), the parameter is silently forced to `False` for aggregate list operations. |
 | `IS_STATEFUL` | No | When `true`, uses stateful Streamable HTTP with session tracking. When `false` (default), uses stateless mode. |
-| `INVOICESHELF_PUBLIC_URL` | No | Public-facing URL to replace internal Docker URLs in responses. Defaults to `INVOICESHELF_BASE_URL` if not set. |
 
 ## 📦 Installation & Local Development
 
@@ -61,24 +61,28 @@ docker run -d --name invoiceshelf-mcp \
     -e INVOICESHELF_PUBLIC_URL="https://invoiceshelf.example.com" \
     -e MCP_SERVER_PORT=80 \
     invoiceshelf-mcp:latest
+```
 
 The MCP server serves at `http://invoiceshelf-mcp:80/mcp`
 (Streamable HTTP).
-```
 
 ## ⚠️ Important Notes
 
 - **📋 `include_all_fields`** — The `include_all_fields` parameter (available
-  on all `get_*` and `list_*` tools) controls whether all available fields
-  are included in responses. Defaults to `False` for performance; set to
-  `True` only when additional fields are needed.
-- **⚡ TOON Compression** — All list responses are automatically compressed
-  using TOON (Token-Optimized Object Notation) to reduce token
+  on all projectable `get_*` and `list_*` tools) controls whether all available
+  fields are included in responses. Defaults to `False` for performance; set
+  to `True` only when additional fields are needed.
+- **🔒 `ALLOW_ALL_AGGREGATE`** — Controls whether aggregate listing tools
+  respect the `include_all_fields` parameter. When set to `false` (default),
+  all aggregate list operations silently return only default fields regardless
+  of the caller's request.
+- **⚡ TOON Compression** — All bulk list responses are automatically
+  compressed using TOON (Token-Optimized Object Notation) to reduce token
   consumption by 30-60%.
 - **📝 Required Fields & Defaults** — Each `create_*` tool requires specific
   key fields (e.g. `name` for resources). All other fields default to
-  empty strings or reasonable values. The company assignment is
-  automatically set to the authenticated user's company for most resources.
+  empty strings or reasonable values. The owner/user assignment field is
+  automatically set to the authenticated user for most resources.
 
 ## 🛠️ API Tool Mapping
 
