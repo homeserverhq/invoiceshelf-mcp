@@ -21,7 +21,7 @@ and relationship management.
   and maximize context window efficiency.
 - **🚀 Efficient Gets** — GET responses return only commonly used fields by
   default. Full objects are available via an `include_all_fields` flag.
-- **🧪 Comprehensive Testing** — 184+ automated tests covering all tool
+- **🧪 Comprehensive Testing** — 251+ automated tests covering all tool
   domains, run via the test runner pipeline.
 - **🏷️ Tool Annotations** — All tools expose standard MCP ToolAnnotations hints (readOnlyHint, destructiveHint, idempotentHint, openWorldHint). The tags field carries grouping metadata (basic/primary/advanced + invoiceshelf).
 
@@ -31,6 +31,7 @@ and relationship management.
 |----------|----------|-------------|
 | `INVOICESHELF_BASE_URL` | Yes | Docker-internal URL of the InvoiceShelf API |
 | `INVOICESHELF_PUBLIC_URL` | No | External client-facing URL of your InvoiceShelf instance (e.g. `https://invoiceshelf.example.com`). When set, certain tools apply this base URL to the response. Falls back to `INVOICESHELF_BASE_URL` if unset. |
+| `INVOICESHELF_DEFAULT_COMPANY_ID` | No | Default company ID used to scope company-scoped tools when the caller omits `company_id`. Company-scoped tools require `company_id` unless this variable is set (`list_all_companies` and `check_server_status` are exempt). |
 | `MCP_SERVER_PORT` | Yes | Port number the MCP server listens on |
 | `ALLOW_ALL_AGGREGATE` | No | When `true`, aggregate listing tools honor the `include_all_fields` parameter. When `false` (default), the parameter is silently forced to `False` for aggregate list operations. |
 | `IS_STATEFUL` | No | When `true`, uses stateful Streamable HTTP with session tracking. When `false` (default), uses stateless mode. |

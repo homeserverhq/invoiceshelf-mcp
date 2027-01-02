@@ -80,6 +80,15 @@ class InvoiceShelfAdapter:
         self.own_email = ""
         self.is_admin = False
         self.company_currency_id: int | None = None
+        self.company_currency_precision: int = 2
+        self.currencies: dict[int, dict[str, Any]] = {}
+        self.foreign_currency_id: int | None = None
+        self.foreign_currency_precision: int | None = None
+        self.second_company_id: str = ""
+        self.second_company_currency_id: int | None = None
+        self.second_company_currency_precision: int | None = None
+        self.multi_company_error: str = ""
+        self._created_second_company: dict[str, str] | None = None
         self.country_id: str = "1"
         self.snapshot_before: dict[str, dict[str, Any]] = {}
         self.snapshot_errors: dict[str, str] = {}
@@ -279,12 +288,35 @@ class InvoiceShelfAdapter:
             ccc = bootstrap.get("current_company_currency") or {}
             if ccc.get("id") is not None:
                 self.company_currency_id = int(ccc["id"])
+            if ccc.get("precision") is not None:
+                self.company_currency_precision = int(ccc["precision"])
             if self.own_user_id:
                 self.allowed_mutation_ids.add(self.own_user_id)
             countries = extract_objects(self._get("/api/v1/countries"))
             if countries:
                 self.country_id = str(countries[0].get("id") or "1")
             currencies = extract_objects(self._get("/api/v1/currencies"))
+            self.currencies = {
+                int(x["id"]): x for x in currencies
+                if x.get("id") is not None
+            }
+            for cid, currency in sorted(self.currencies.items()):
+                precision = int(currency.get("precision", 2) or 2)
+                if (
+                    cid != self.company_currency_id
+                    and precision != self.company_currency_precision
+                ):
+                    self.foreign_currency_id = cid
+                    self.foreign_currency_precision = precision
+                    break
+            if self.foreign_currency_id is None:
+                for cid in sorted(self.currencies):
+                    if cid != self.company_currency_id:
+                        self.foreign_currency_id = cid
+                        self.foreign_currency_precision = int(
+                            self.currencies[cid].get("precision", 2) or 2
+                        )
+                        break
             self.reference_ids["countries"] = {
                 str(x.get("id")) for x in countries if x.get("id") is not None
             }
@@ -305,6 +337,10 @@ class InvoiceShelfAdapter:
             for resource, obj in self.snapshot_before.items():
                 if obj.get("error"):
                     self.snapshot_errors[resource] = obj["error"]
+        try:
+            self._setup_multi_company(run_id)
+        except Exception as exc:
+            self.multi_company_error = f"{type(exc).__name__}: {exc}"
         tenant_enabled = os.getenv("AUDIT_TENANT", "true").lower() not in (
             "false", "0", "no",
         )
@@ -315,6 +351,93 @@ class InvoiceShelfAdapter:
                 self.tenant = None
                 self.tenant_error = f"{type(exc).__name__}: {exc}"
         return warnings
+
+    def _setup_multi_company(self, run_id: str) -> None:
+        companies = extract_objects(self._get("/api/v1/companies"))
+        existing = [
+            obj for obj in companies
+            if str(obj.get("id")) not in ("", self.own_company_id)
+        ]
+        if existing:
+            chosen = existing[0]
+            second_id = str(chosen.get("id"))
+            boot = self._get(
+                "/api/v1/bootstrap", headers={"company": second_id}
+            )
+            ccc = boot.get("current_company_currency") or {}
+            currency_id = int(ccc["id"]) if ccc.get("id") is not None else None
+            if currency_id is None:
+                currency_id = self.foreign_currency_id or self.company_currency_id
+            precision = (
+                int(ccc["precision"]) if ccc.get("precision") is not None
+                else int(self.currencies.get(currency_id, {}).get("precision", 2) or 2)
+            )
+            boot_company = (boot.get("current_company") or {}).get("id")
+            if str(boot_company) != second_id:
+                raise AuditError(
+                    f"second company bootstrap resolved to {boot_company!r}, "
+                    f"expected {second_id!r}"
+                )
+            self.second_company_id = second_id
+            self.second_company_currency_id = currency_id
+            self.second_company_currency_precision = precision
+            return
+        currency_id = self.foreign_currency_id or self.company_currency_id
+        if currency_id is None:
+            raise AuditError("no currency available for second company fixture")
+        name = f"MCPAudit-{run_id}-second"
+        company_resp = self._request(
+            "POST", "/api/v1/companies",
+            json={
+                "name": name,
+                "currency": int(currency_id),
+                "address": {"country_id": int(self.country_id)},
+            },
+        )
+        company = (
+            company_resp.get("data", company_resp)
+            if isinstance(company_resp, dict) else {}
+        )
+        second_id = str(company.get("id") or "")
+        if not second_id:
+            raise AuditError("second company creation returned no id")
+        self._created_second_company = {
+            "company_id": second_id, "company_name": name,
+        }
+        self.second_company_id = second_id
+        self.second_company_currency_id = int(currency_id)
+        self.second_company_currency_precision = int(
+            self.currencies.get(int(currency_id), {}).get("precision", 2) or 2
+        )
+
+    def teardown_multi_company(self) -> list[str]:
+        errors: list[str] = []
+        created = self._created_second_company
+        if not created:
+            return errors
+        company_id = created.get("company_id", "")
+        company_name = created.get("company_name", "")
+        try:
+            self._request(
+                "POST", "/api/v1/companies/delete",
+                headers={"company": company_id},
+                json={"name": company_name},
+            )
+        except AuditError as exc:
+            if "404" not in str(exc):
+                errors.append(f"second company delete failed: {exc}")
+        try:
+            companies = extract_objects(self._get("/api/v1/companies"))
+            if any(str(item.get("id")) == company_id for item in companies):
+                errors.append(f"second company {company_id} still listed")
+        except Exception as exc:
+            errors.append(f"second company absence verification failed: {exc}")
+        if not errors:
+            self._created_second_company = None
+            self.second_company_id = ""
+            self.second_company_currency_id = None
+            self.second_company_currency_precision = None
+        return errors
 
     def _setup_tenant(self, run_id: str) -> None:
         name = f"MCPAudit-{run_id}-tenant"

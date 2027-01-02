@@ -213,6 +213,7 @@ class AuditClient:
         self._session_id = ""
         self._tools: list[dict[str, Any]] | None = None
         self.call_log: list[str] = []
+        self.company_id: int | None = None
         self._initialize()
 
     def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -257,7 +258,19 @@ class AuditClient:
         })
         self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
-    def call(self, name: str, arguments: dict[str, Any] | None = None) -> ToolCall:
+    def call(self, name: str, arguments: dict[str, Any] | None = None,
+             inject_company: bool = True) -> ToolCall:
+        args = dict(arguments or {})
+        if (
+            inject_company
+            and self.company_id is not None
+            and "company_id" not in args
+            and name not in (
+                "check_server_status", "list_all_companies",
+                "get_company_roles_by_id",
+            )
+        ):
+            args["company_id"] = self.company_id
         self._id += 1
         self.call_log.append(name)
         started = time.perf_counter()
@@ -265,12 +278,12 @@ class AuditClient:
             "jsonrpc": "2.0",
             "id": self._id,
             "method": "tools/call",
-            "params": {"name": name, "arguments": arguments or {}},
+            "params": {"name": name, "arguments": args},
         })
         elapsed = time.perf_counter() - started
         if "error" in data:
             raise AuditError(f"{name}: JSON-RPC error: {data['error']}")
-        return ToolCall(name, arguments or {}, data.get("result"), elapsed)
+        return ToolCall(name, args, data.get("result"), elapsed)
 
     def tools(self) -> list[dict[str, Any]]:
         if self._tools is None:

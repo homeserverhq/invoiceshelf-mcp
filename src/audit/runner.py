@@ -210,9 +210,18 @@ def main(argv: list[str] | None = None) -> int:
         warnings = adapter.preflight(run.run_id, full=bool(args.all or domains))
         guard.observe_snapshot(adapter.snapshot_before)
         run.warnings.extend(warnings)
+        primary.company_id = int(adapter.own_company_id) if adapter.own_company_id else None
         if adapter.own_user_id:
             run.allow("primary", "users", adapter.own_user_id)
             run.allow("primary", "companies", adapter.own_company_id)
+        if adapter.second_company_id:
+            run.allow("primary", "companies", adapter.second_company_id)
+        if adapter.multi_company_error:
+            run.record(
+                "isolation", "multi_company_setup",
+                "multi-company fixture setup", "", "FAIL",
+                f"multi-company fixture setup failed: {adapter.multi_company_error}",
+            )
         for ref_resource, ref_ids in adapter.reference_ids.items():
             for ref_id in ref_ids:
                 run.allow("primary", ref_resource, ref_id)
@@ -229,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             user_id = adapter.tenant.get("user_id", "")
             company_id = adapter.tenant.get("company_id", "")
+            clients["tenant"].company_id = int(company_id) if company_id else None
             run.allow("tenant", "users", user_id)
             run.allow("tenant", "companies", company_id)
             run.tenant = {
@@ -253,6 +263,12 @@ def main(argv: list[str] | None = None) -> int:
 
     teardown_errors: list[str] = []
     if adapter is not None:
+        multi_errors = adapter.teardown_multi_company()
+        if multi_errors:
+            for error in multi_errors:
+                run.record("residue", "multi_company_teardown",
+                           "multi-company fixture cleanup", "", "FAIL", error)
+            teardown_errors.extend(multi_errors)
         had_tenant_info = bool(run.tenant)
         had_partial_resources = bool(
             adapter._cleanup_handles or adapter._partial_tenant or adapter.tenant_token
@@ -297,6 +313,20 @@ def main(argv: list[str] | None = None) -> int:
         _residue(run, adapter)
 
     metadata = {
+        "multi_company": {
+            "second_company_id_prefix": (
+                adapter.second_company_id[:4]
+                if adapter is not None and adapter.second_company_id else ""
+            ),
+            "second_currency_id": (
+                adapter.second_company_currency_id
+                if adapter is not None else None
+            ),
+            "second_currency_precision": (
+                adapter.second_company_currency_precision
+                if adapter is not None else None
+            ),
+        },
         "identity": {
             "role": "admin" if (adapter and adapter.is_admin) else "user",
             "user_id_prefix": (adapter.own_user_id[:4] if adapter else ""),
@@ -340,6 +370,18 @@ def main(argv: list[str] | None = None) -> int:
             "Tenant isolation uses a disposable company/user created and torn down via "
             "backend REST; setup failure is fail-closed FAIL (never silent SKIP) unless "
             "explicitly opted out with --no-tenant/AUDIT_TENANT=false.",
+            "Multi-company scoping: every company-scoped tool sends the selected "
+            "company header; currency/bootstrap caches are keyed by "
+            "(api_key, company_id); missing company_id without "
+            "INVOICESHELF_DEFAULT_COMPANY_ID returns a tool error before any backend "
+            "call, and inaccessible company ids are refused by the client membership "
+            "guard. A second company with a distinct default currency precision "
+            "exercises same-token isolation and per-company money conversion.",
+            "Partial updates: PUT tools read the raw record with convert_money=False, "
+            "preserve all editable fields in raw minor units, overlay converted "
+            "supplied changes, and reject currency changes without explicit monetary "
+            "value + exchange_rate. GET-to-PUT race (no PATCH/optimistic lock) is a "
+            "residual backend limitation.",
         ],
     }
     write_markdown(run, live_tools, args.report, metadata,

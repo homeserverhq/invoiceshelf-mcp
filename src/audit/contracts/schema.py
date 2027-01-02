@@ -289,6 +289,30 @@ def metadata_checks(sc: Scenario) -> None:
     check("include_all_fields docstring wording is exact (source AST)",
           not problems, f"problems: {problems[:20]}")
 
+    exempt_company = {"check_server_status", "list_all_companies"}
+    missing_company: list[str] = []
+    bad_company_desc: list[str] = []
+    for name, tool in by_name.items():
+        props = _props(tool)
+        if name in exempt_company:
+            if "company_id" in props:
+                bad_company_desc.append(f"{name}:exempt-exposes-company_id")
+            continue
+        if "company_id" not in props:
+            missing_company.append(name)
+            continue
+        desc = str((props.get("company_id") or {}).get("description") or "").strip()
+        if not desc:
+            bad_company_desc.append(f"{name}:missing-description")
+    check("every company-scoped tool exposes company_id in schema",
+          not missing_company, f"missing: {missing_company[:30]}")
+    check("company_id schema carries a clear description",
+          not bad_company_desc, f"bad: {bad_company_desc[:30]}")
+    roles_schema = by_name.get("get_company_roles_by_id", {}).get("inputSchema") or {}
+    check("get_company_roles_by_id special-case requires its own company_id",
+          "company_id" in set(roles_schema.get("required") or []),
+          f"required={roles_schema.get('required')}")
+
     targetless: list[str] = []
     for name, tool in by_name.items():
         if not (

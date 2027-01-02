@@ -7,6 +7,7 @@ local-only fixtures).
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import os
@@ -23,6 +24,8 @@ from ..client import (
     _parse_iso_datetime,
     _validate_date_only,
     _validate_http_url,
+    reset_company_id,
+    set_company_id,
 )
 from .backend import InvoiceShelfAdapter, extract_objects
 from .expect import (
@@ -367,6 +370,106 @@ def check_cleanup_and_report() -> None:
     }, 0.0)
     assert call.items() == [{"id": 1}]
     assert find_record_id({"data": {"id": 9}}) == 9
+
+
+
+class _FakeUpdateClient(InvoiceShelfClient):
+    def __init__(self) -> None:
+        super().__init__(base_url="http://internal-api:8080")
+        self.raw_record = {
+            "id": 5,
+            "expense_date": "2026-01-02",
+            "expense_number": "EXP-1",
+            "expense_category_id": 3,
+            "payment_method_id": 4,
+            "amount": 12345,
+            "customer_id": 7,
+            "notes": "original note",
+            "currency_id": 14,
+            "exchange_rate": 1.5,
+        }
+        self.sent_body = None
+
+    async def get(self, path: str, api_key=None, **kwargs):
+        if path.endswith("/currencies"):
+            return {"data": [
+                {"id": 13, "code": "KES", "precision": 2},
+                {"id": 14, "code": "KWD", "precision": 3},
+            ]}
+        if path.endswith("/bootstrap"):
+            return {"current_company_currency": {"id": 13, "precision": 2}}
+        return {"data": dict(self.raw_record)}
+
+    async def put(self, path: str, api_key=None, **kwargs):
+        self.sent_body = kwargs.get("json")
+        return {"data": {"id": 5, **self.sent_body}}
+
+
+@selftest("partial_put_preservation_helper")
+def check_partial_put_helper() -> None:
+    async def run() -> None:
+        token = set_company_id(1)
+        try:
+            client = _FakeUpdateClient()
+            await client._put_preserving(
+                "/api/v1/expenses/5", {"notes": "updated note"},
+                "token", True, "expense",
+            )
+            body = client.sent_body or {}
+            assert body.get("notes") == "updated note"
+            assert body.get("amount") == 12345
+            assert isinstance(body.get("amount"), int)
+            assert body.get("currency_id") == 14
+            assert body.get("exchange_rate") == 1.5
+            assert body.get("expense_number") == "EXP-1"
+            assert body.get("customer_id") == 7
+            assert body.get("payment_method_id") == 4
+            assert body.get("expense_category_id") == 3
+            assert body.get("expense_date") == "2026-01-02"
+
+            client.sent_body = None
+            await client._put_preserving(
+                "/api/v1/expenses/5", {"amount": 7.777},
+                "token", True, "expense",
+            )
+            body = client.sent_body or {}
+            assert body.get("amount") == 7777
+            assert isinstance(body.get("amount"), int)
+            assert body.get("notes") == "original note"
+            assert body.get("expense_number") == "EXP-1"
+            assert body.get("customer_id") == 7
+            assert body.get("payment_method_id") == 4
+            assert body.get("currency_id") == 14
+            assert body.get("exchange_rate") == 1.5
+
+            client.sent_body = None
+            try:
+                await client._put_preserving(
+                    "/api/v1/expenses/5", {"currency_id": 13},
+                    "token", True, "expense",
+                )
+            except ValueError as exc:
+                assert "requires explicit amount and exchange_rate" in str(exc)
+            else:
+                raise AssertionError("currency change without amount/rate accepted")
+            assert client.sent_body is None
+
+            await client._put_preserving(
+                "/api/v1/expenses/5",
+                {"currency_id": 13, "amount": 12.34, "exchange_rate": "2"},
+                "token", True, "expense",
+            )
+            body = client.sent_body or {}
+            assert body.get("currency_id") == 13
+            assert body.get("amount") == 1234
+            assert isinstance(body.get("amount"), int)
+            assert body.get("exchange_rate") == "2"
+            assert body.get("notes") == "original note"
+            assert body.get("expense_number") == "EXP-1"
+        finally:
+            reset_company_id(token)
+
+    asyncio.run(run())
 
 
 def main() -> int:

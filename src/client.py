@@ -2,10 +2,27 @@ import copy
 import datetime as dt
 import os
 import re
+from contextvars import ContextVar
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
 import httpx
+
+_current_company_id: ContextVar[Optional[int]] = ContextVar(
+    "invoiceshelf_company_id", default=None
+)
+
+
+def set_company_id(company_id: Optional[int]):
+    return _current_company_id.set(company_id)
+
+
+def reset_company_id(token: Any) -> None:
+    _current_company_id.reset(token)
+
+
+def get_company_id() -> Optional[int]:
+    return _current_company_id.get()
 
 
 COMMON_FIELDS: dict[str, set[str]] = {
@@ -225,6 +242,91 @@ def _pagination_params(page: Any, page_size: Any) -> dict[str, str]:
         params["limit"] = "all"
     return params
 
+
+_BACKEND_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+_LINE_ITEM_FIELDS = (
+    "name", "description", "price", "quantity", "discount_type",
+    "discount_val", "tax", "item_id", "unit_name",
+)
+_TAX_PAYLOAD_FIELDS = (
+    "tax_type_id", "name", "percent", "amount", "calculation_type",
+    "fixed_amount", "compound_tax", "collective_tax",
+)
+_ADDRESS_FIELDS = (
+    "name", "address_street_1", "address_street_2", "city", "state",
+    "country_id", "zip", "phone", "fax",
+)
+
+
+def _map_line_item(raw: dict[str, Any]) -> dict[str, Any]:
+    out = {
+        key: copy.deepcopy(raw[key]) for key in _LINE_ITEM_FIELDS if key in raw
+    }
+    out.setdefault("discount_val", 0)
+    out.setdefault("discount_type", "none")
+    out.setdefault("tax", 0)
+    if isinstance(raw.get("taxes"), list):
+        out["taxes"] = [
+            _map_tax(tax) for tax in raw["taxes"] if isinstance(tax, dict)
+        ]
+    return out
+
+
+def _map_tax(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: copy.deepcopy(raw[key]) for key in _TAX_PAYLOAD_FIELDS if key in raw
+    }
+
+
+def _map_abilities(raw: list[Any]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if isinstance(item, str):
+            out.append({"ability": item})
+        elif isinstance(item, dict):
+            ability = item.get("ability") or item.get("name")
+            if ability:
+                out.append({"ability": str(ability)})
+    return out
+
+
+def _map_address(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: copy.deepcopy(raw[key]) for key in _ADDRESS_FIELDS if key in raw
+    }
+
+
+def _preserve_wire_value(field: str, value: Any) -> Any:
+    if isinstance(value, str):
+        if field in DATETIME_FIELDS and not _BACKEND_DATETIME_RE.match(value):
+            try:
+                parsed = _parse_iso_datetime(value) if _ISO_DATETIME_RE.match(value) else dt.datetime.fromisoformat(
+                    value.replace("Z", "+00:00")
+                )
+                if parsed.tzinfo is not None:
+                    parsed = parsed.astimezone(dt.timezone.utc)
+                return parsed.strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return value
+        if field in DATE_ONLY_FIELDS and len(value) > 10 and value[4] == "-" and value[7] == "-":
+            return value[:10]
+    return copy.deepcopy(value)
+
+
+def _normalize_changes(payload: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in payload.items():
+        if isinstance(value, str) and value:
+            if key in DATETIME_FIELDS:
+                result[key] = _normalize_datetime(value)
+                continue
+            if key in DATE_ONLY_FIELDS:
+                result[key] = _validate_date_only(value)
+                continue
+        result[key] = copy.deepcopy(value)
+    return result
+
+
 class InvoiceShelfClient:
 
     def __init__(self, base_url: Optional[str] = None):
@@ -255,20 +357,68 @@ class InvoiceShelfClient:
             self._public_headers["X-Forwarded-Proto"] = parts.scheme.lower()
             if parts.port:
                 self._public_headers["X-Forwarded-Port"] = str(parts.port)
-        self._currencies_by_id: dict[int, dict] = {}
-        self._currency_seeding: bool = False
-        self._bootstrap_cache: dict[str, dict[str, Any]] = {}
-        self._company_default_precision: int = 2
-        self._company_currency_id: Optional[int] = None
+        # All company-dependent state is keyed by (api_key, company_id) so
+        # switching companies in one process never leaks currency/precision
+        # state between tenants. No shared mutable currency attributes.
+        self._currencies_by_id: dict[tuple[str, Optional[int]], dict[int, dict]] = {}
+        self._bootstrap_cache: dict[tuple[str, Optional[int]], dict[str, Any]] = {}
+        self._membership_cache: dict[tuple[str, int], bool] = {}
+        self._membership_inflight: set[tuple[str, int]] = set()
+
+    def _state_key(self, api_key: Optional[str] = None) -> tuple[str, Optional[int]]:
+        return (api_key or "", _current_company_id.get())
 
     def _get_headers(self, api_key: Optional[str] = None) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        company_id = _current_company_id.get()
+        if company_id is not None:
+            headers["company"] = str(company_id)
         return headers
 
-    async def request(self, method: str, path: str, api_key: Optional[str] = None, keep_roles: bool = False, convert_money: bool = True, **kwargs: Any) -> Any:
+    async def _validate_company_access(self, api_key: Optional[str], company_id: int) -> None:
+        key = (api_key or "", company_id)
+        cached = self._membership_cache.get(key)
+        if cached is True:
+            return
+        if cached is False:
+            raise ValueError(
+                f"company_id {company_id} is not accessible for the authenticated user"
+            )
+        if key in self._membership_inflight:
+            return
+        self._membership_inflight.add(key)
+        try:
+            data = await self.get(
+                f"{PREFIX}/companies", api_key, convert_money=False,
+                rewrite_urls=False,
+            )
+            companies = self._unwrap(data)
+            ids: set[int] = set()
+            for item in companies if isinstance(companies, list) else []:
+                if isinstance(item, dict) and item.get("id") is not None:
+                    try:
+                        ids.add(int(item["id"]))
+                    except (TypeError, ValueError):
+                        continue
+            ok = company_id in ids
+        finally:
+            self._membership_inflight.discard(key)
+        self._membership_cache[key] = ok
+        if not ok:
+            raise ValueError(
+                f"company_id {company_id} is not accessible for the authenticated user"
+            )
+
+    async def request(self, method: str, path: str, api_key: Optional[str] = None, keep_roles: bool = False, convert_money: bool = True, rewrite_urls: bool = True, **kwargs: Any) -> Any:
         url = f"{self.base_url}{path}"
+        company_id = _current_company_id.get()
+        if (
+            company_id is not None
+            and path not in (f"{PREFIX}/companies", "/api/ping")
+        ):
+            await self._validate_company_access(api_key, company_id)
         headers = self._get_headers(api_key)
         headers.update(self._public_headers)
         async with httpx.AsyncClient(timeout=60.0) as client:
@@ -297,11 +447,15 @@ class InvoiceShelfClient:
                 # Inbound money conversion on the response
                 if convert_money:
                     await self._ensure_currencies(api_key)
-                    await self._ensure_company_currency(api_key)
-                    self._inbound_money_convert(data, self._company_default_precision)
+                    state = await self._get_company_state(api_key)
+                    currencies = self._currencies_by_id.get(self._state_key(api_key), {})
+                    self._inbound_money_convert(
+                        data, int(state.get("precision", 2)), currencies
+                    )
                 if not keep_roles:
                     data = _strip_roles(data)
-                data = self._rewrite_public_urls(data)
+                if rewrite_urls:
+                    data = self._rewrite_public_urls(data)
                 return data
             return {"text": response.text}
 
@@ -341,8 +495,11 @@ class InvoiceShelfClient:
             result[k] = copy.deepcopy(v)
         if api_key:
             await self._ensure_currencies(api_key)
-            await self._ensure_company_currency(api_key)
-            self._outbound_money_convert(result, self._company_default_precision)
+            state = await self._get_company_state(api_key)
+            currencies = self._currencies_by_id.get(self._state_key(api_key), {})
+            self._outbound_money_convert(
+                result, int(state.get("precision", 2)), currencies
+            )
         return result
 
     def _rewrite_public_urls(self, data: Any) -> Any:
@@ -361,85 +518,284 @@ class InvoiceShelfClient:
     # Currency-aware money conversion (used by request())
     # =========================================================================
 
-    async def _ensure_currencies(self, api_key: Optional[str] = None) -> None:
-        if self._currencies_by_id or self._currency_seeding:
-            return
-        self._currency_seeding = True
-        try:
-            data = await self.get(f"{PREFIX}/currencies", api_key)
-            for c in (self._unwrap(data) or []):
-                if isinstance(c, dict) and "id" in c:
-                    cid = int(c["id"])
-                    self._currencies_by_id[cid] = c
-        except Exception:
-            self._currencies_by_id = {}
-        finally:
-            self._currency_seeding = False
-
-    async def _ensure_company_currency(self, api_key: Optional[str] = None) -> None:
-        cache_key = api_key or ""
-        cached = self._bootstrap_cache.get(cache_key)
+    async def _ensure_currencies(self, api_key: Optional[str] = None) -> dict[int, dict]:
+        key = self._state_key(api_key)
+        cached = self._currencies_by_id.get(key)
         if cached is not None:
-            self._company_default_precision = int(cached.get("precision", 2))
-            self._company_currency_id = cached.get("currency_id")
-            return
-        # Mark in-flight to avoid recursive bootstrap calls.
-        self._bootstrap_cache[cache_key] = {"precision": 2, "currency_id": None}
+            return cached
+        data = await self.get(
+            f"{PREFIX}/currencies", api_key, convert_money=False, rewrite_urls=False
+        )
+        currencies: dict[int, dict] = {}
+        for c in (self._unwrap(data) or []):
+            if isinstance(c, dict) and "id" in c:
+                cid = int(c["id"])
+                currencies[cid] = c
+        self._currencies_by_id[key] = currencies
+        return currencies
+
+    async def _get_company_state(self, api_key: Optional[str] = None) -> dict[str, Any]:
+        key = self._state_key(api_key)
+        cached = self._bootstrap_cache.get(key)
+        if cached is not None:
+            return cached
+        state: dict[str, Any] = {"precision": 2, "currency_id": None}
         try:
-            data = await self.get(f"{PREFIX}/bootstrap", api_key)
+            data = await self.get(
+                f"{PREFIX}/bootstrap", api_key, convert_money=False,
+                rewrite_urls=False,
+            )
             unwrapped = self._unwrap(data)
             ccc = (unwrapped or {}).get("current_company_currency") or {}
             precision = int(ccc.get("precision", 2)) if ccc.get("precision") is not None else 2
             currency_id = int(ccc["id"]) if ccc.get("id") is not None else None
-            self._bootstrap_cache[cache_key] = {
-                "precision": precision,
-                "currency_id": currency_id,
-            }
-            self._company_default_precision = precision
-            self._company_currency_id = currency_id
+            state = {"precision": precision, "currency_id": currency_id}
         except Exception:
-            self._bootstrap_cache[cache_key] = {"precision": 2, "currency_id": None}
-            self._company_default_precision = 2
+            state = {"precision": 2, "currency_id": None}
+        self._bootstrap_cache[key] = state
+        return state
 
     async def resolve_company_currency_id(self, api_key: Optional[str] = None, provided: Any = None) -> int:
         if provided not in (None, "", 0):
             return int(provided)
-        await self._ensure_company_currency(api_key)
-        if self._company_currency_id is None:
+        state = await self._get_company_state(api_key)
+        if state.get("currency_id") is None:
             raise RuntimeError("Unable to resolve company default currency; specify currency_id explicitly")
-        return self._company_currency_id
+        return int(state["currency_id"])
 
-    def _get_precision(self, currency_id: Any) -> int:
+    def _get_precision(
+        self, currency_id: Any, currencies: Optional[dict[int, dict]] = None,
+        default_precision: int = 2,
+    ) -> int:
         if currency_id is not None:
-            c = self._currencies_by_id.get(int(currency_id))
-            if c:
-                return int(c.get("precision", 2))
-        return self._company_default_precision
+            try:
+                cid = int(currency_id)
+            except (TypeError, ValueError):
+                cid = None
+            if cid is not None:
+                pool = currencies if currencies is not None else {}
+                c = pool.get(cid)
+                if c:
+                    return int(c.get("precision", 2))
+        return default_precision
 
-    def _inbound_money_convert(self, data: Any, default_precision: int) -> None:
+    @staticmethod
+    def _dict_currency_id(data: dict[str, Any]) -> Any:
+        cid = data.get("currency_id")
+        if cid is None and isinstance(data.get("currency"), dict):
+            cid = data["currency"].get("id")
+        return cid
+
+    def _inbound_money_convert(
+        self, data: Any, default_precision: int,
+        currencies: Optional[dict[int, dict]] = None,
+    ) -> None:
         if isinstance(data, dict):
-            cid = data.get("currency_id")
-            precision = self._get_precision(cid) if cid is not None else default_precision
+            cid = self._dict_currency_id(data)
+            precision = (
+                self._get_precision(cid, currencies, default_precision)
+                if cid is not None else default_precision
+            )
             _apply_money_factor(data, 10 ** precision, precision, is_outbound=False)
             for v in data.values():
                 if isinstance(v, (dict, list)):
-                    self._inbound_money_convert(v, precision)
+                    self._inbound_money_convert(v, precision, currencies)
         elif isinstance(data, list):
             for item in data:
-                self._inbound_money_convert(item, default_precision)
+                self._inbound_money_convert(item, default_precision, currencies)
 
-    def _outbound_money_convert(self, data: Any, default_precision: int) -> None:
+    def _outbound_money_convert(
+        self, data: Any, default_precision: int,
+        currencies: Optional[dict[int, dict]] = None,
+    ) -> None:
         if isinstance(data, dict):
-            cid = data.get("currency_id")
-            precision = self._get_precision(cid) if cid is not None else default_precision
+            cid = self._dict_currency_id(data)
+            precision = (
+                self._get_precision(cid, currencies, default_precision)
+                if cid is not None else default_precision
+            )
             _apply_money_factor(data, 10 ** precision, precision, is_outbound=True)
             for k, v in list(data.items()):
                 if isinstance(v, dict):
-                    self._outbound_money_convert(v, precision)
+                    self._outbound_money_convert(v, precision, currencies)
                 elif isinstance(v, list):
                     for item in v:
                         if isinstance(item, dict):
-                            self._outbound_money_convert(item, precision)
+                            self._outbound_money_convert(item, precision, currencies)
+
+    # =========================================================================
+    # Partial PUT preservation (centralized helper)
+    # =========================================================================
+
+    _UPDATE_EDITABLE: dict[str, tuple[str, ...]] = {
+        "customer": (
+            "name", "email", "phone", "company_name", "contact_name", "website",
+            "prefix", "tax_id", "enable_portal", "currency_id", "estimate_prefix",
+            "payment_prefix", "invoice_prefix", "billing", "shipping",
+        ),
+        "item": ("name", "price", "unit_id", "description"),
+        "unit": ("name",),
+        "invoice": (
+            "invoice_date", "due_date", "customer_id", "invoice_number",
+            "reference_number", "exchange_rate", "discount", "discount_val",
+            "sub_total", "total", "tax", "template_name", "notes",
+            "discount_type", "tax_included", "currency_id", "tax_per_item",
+            "discount_per_item", "sent", "viewed", "sales_tax_type",
+            "sales_tax_address_type", "items", "taxes",
+        ),
+        "estimate": (
+            "estimate_date", "expiry_date", "customer_id", "estimate_number",
+            "reference_number", "exchange_rate", "discount", "discount_val",
+            "sub_total", "total", "tax", "template_name", "notes",
+            "discount_type", "tax_included", "currency_id", "tax_per_item",
+            "discount_per_item", "sales_tax_type", "sales_tax_address_type",
+            "items", "taxes",
+        ),
+        "expense": (
+            "expense_date", "expense_number", "expense_category_id",
+            "payment_method_id", "amount", "customer_id", "notes",
+            "currency_id", "exchange_rate",
+        ),
+        "expense_category": ("name", "description"),
+        "payment": (
+            "payment_date", "customer_id", "amount", "payment_number",
+            "invoice_id", "payment_method_id", "notes", "currency_id",
+            "exchange_rate",
+        ),
+        "payment_method": ("name",),
+        "custom_field": (
+            "name", "label", "model_type", "order", "type", "is_required",
+            "options", "placeholder",
+        ),
+        "tax_type": (
+            "name", "calculation_type", "percent", "fixed_amount",
+            "description", "compound_tax", "collective_tax",
+        ),
+        "note": ("type", "name", "notes", "is_default"),
+        "recurring_invoice": (
+            "starts_at", "send_automatically", "customer_id", "exchange_rate",
+            "discount", "discount_val", "sub_total", "total", "tax", "status",
+            "frequency", "limit_by", "limit_count", "limit_date", "notes",
+            "discount_type", "tax_included", "template_name", "currency_id",
+            "tax_per_item", "discount_per_item", "sales_tax_type",
+            "sales_tax_address_type", "items", "taxes",
+        ),
+        "role": ("name", "abilities"),
+    }
+
+    async def _put_preserving(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        api_key: Optional[str],
+        include_all_fields: bool,
+        resource_key: str,
+        currency_change_requires: tuple[str, ...] = ("amount", "exchange_rate"),
+    ) -> Any:
+        """Read raw current record (minor units), preserve all editable fields,
+        overlay supplied changes (converted once from display units), and PUT.
+        """
+        raw_data = await self.get(
+            path, api_key, convert_money=False, rewrite_urls=False
+        )
+        raw = self._unwrap(raw_data)
+        if not isinstance(raw, dict):
+            raise RuntimeError(f"Unable to read current {resource_key} record for partial update")
+
+        raw_currency = raw.get("currency_id")
+        if raw_currency is None and isinstance(raw.get("currency"), dict):
+            raw_currency = raw["currency"].get("id")
+        raw_currency_int: Optional[int] = None
+        if raw_currency is not None:
+            try:
+                raw_currency_int = int(raw_currency)
+            except (TypeError, ValueError):
+                raw_currency_int = None
+
+        supplied = dict(payload)
+        supplied_currency = supplied.get("currency_id")
+        if supplied_currency not in (None, "") and raw_currency_int is not None:
+            try:
+                supplied_currency_int = int(supplied_currency)
+            except (TypeError, ValueError):
+                supplied_currency_int = None
+            if supplied_currency_int is not None and supplied_currency_int != raw_currency_int:
+                missing = [
+                    key for key in currency_change_requires
+                    if supplied.get(key) in (None, "")
+                ]
+                if missing:
+                    raise ValueError(
+                        f"Changing currency_id from {raw_currency_int} to "
+                        f"{supplied_currency_int} requires explicit "
+                        f"{' and '.join(currency_change_requires)}; no update was sent"
+                    )
+
+        editable = self._UPDATE_EDITABLE.get(resource_key, tuple(raw.keys()))
+        body: dict[str, Any] = {}
+        for field in editable:
+            if field == "items":
+                if isinstance(raw.get("items"), list):
+                    body["items"] = [
+                        _map_line_item(item) for item in raw["items"]
+                        if isinstance(item, dict)
+                    ]
+                continue
+            if field == "taxes":
+                if isinstance(raw.get("taxes"), list):
+                    body["taxes"] = [
+                        _map_tax(item) for item in raw["taxes"]
+                        if isinstance(item, dict)
+                    ]
+                continue
+            if field == "abilities":
+                if isinstance(raw.get("abilities"), list):
+                    body["abilities"] = _map_abilities(raw["abilities"])
+                continue
+            if field in ("billing", "shipping"):
+                address = raw.get(field)
+                if isinstance(address, dict):
+                    body[field] = _map_address(address)
+                continue
+            if field == "currency_id":
+                value = raw.get("currency_id")
+                if value is None:
+                    value = raw_currency_int
+                if value is not None:
+                    body[field] = _preserve_wire_value(field, value)
+                continue
+            if field not in raw:
+                continue
+            value = raw[field]
+            if value is None:
+                continue
+            body[field] = _preserve_wire_value(field, value)
+
+        await self._ensure_currencies(api_key)
+        state = await self._get_company_state(api_key)
+        currencies = self._currencies_by_id.get(self._state_key(api_key), {})
+        target_currency = supplied_currency if supplied_currency not in (None, "") else raw_currency_int
+        target_precision = (
+            self._get_precision(target_currency, currencies, int(state.get("precision", 2)))
+            if target_currency is not None
+            else int(state.get("precision", 2))
+        )
+        changes = _normalize_changes(supplied)
+        conv_changes = copy.deepcopy(changes)
+        if (
+            "discount_val" in conv_changes
+            and "discount_type" not in conv_changes
+            and raw.get("discount_type") == "fixed"
+        ):
+            conv_changes["discount_type"] = "fixed"
+        self._outbound_money_convert(conv_changes, target_precision, currencies)
+        if conv_changes.get("discount_type") == "fixed" and "discount_type" not in changes:
+            conv_changes.pop("discount_type", None)
+        for key, value in conv_changes.items():
+            body[key] = value
+
+        data = await self.put(path, api_key, json=body)
+        return self._apply(data, api_key, include_all_fields, resource_key)
 
     # =========================================================================
     # Customers
@@ -459,8 +815,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "customer")
 
     async def update_customer(self, customer_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/customers/{customer_id}", api_key, json=await self._normalize_payload(payload, api_key))
-        return self._apply(data, api_key, include_all_fields, "customer")
+        return await self._put_preserving(f"{PREFIX}/customers/{customer_id}", payload, api_key, include_all_fields, "customer")
 
     async def delete_customers(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/customers/delete", api_key, json={"ids": ids})
@@ -517,8 +872,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "item")
 
     async def update_item(self, item_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/items/{item_id}", api_key, json=await self._normalize_payload(payload, api_key))
-        return self._apply(data, api_key, include_all_fields, "item")
+        return await self._put_preserving(f"{PREFIX}/items/{item_id}", payload, api_key, include_all_fields, "item")
 
     async def delete_items(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/items/delete", api_key, json={"ids": ids})
@@ -540,8 +894,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "unit")
 
     async def update_unit(self, unit_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/units/{unit_id}", api_key, json=payload)
-        return self._apply(data, api_key, include_all_fields, "unit")
+        return await self._put_preserving(f"{PREFIX}/units/{unit_id}", payload, api_key, include_all_fields, "unit")
 
     async def delete_unit_by_id(self, unit_id: int, api_key: Optional[str] = None) -> Any:
         return await self.delete(f"{PREFIX}/units/{unit_id}", api_key)
@@ -564,8 +917,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "invoice")
 
     async def update_invoice(self, invoice_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/invoices/{invoice_id}", api_key, json=await self._normalize_payload(payload, api_key))
-        return self._apply(data, api_key, include_all_fields, "invoice")
+        return await self._put_preserving(f"{PREFIX}/invoices/{invoice_id}", payload, api_key, include_all_fields, "invoice", ("total", "exchange_rate"))
 
     async def delete_invoices(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/invoices/delete", api_key, json={"ids": ids})
@@ -612,8 +964,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "estimate")
 
     async def update_estimate(self, estimate_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/estimates/{estimate_id}", api_key, json=await self._normalize_payload(payload, api_key))
-        return self._apply(data, api_key, include_all_fields, "estimate")
+        return await self._put_preserving(f"{PREFIX}/estimates/{estimate_id}", payload, api_key, include_all_fields, "estimate", ("total", "exchange_rate"))
 
     async def delete_estimates(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/estimates/delete", api_key, json={"ids": ids})
@@ -664,8 +1015,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "expense")
 
     async def update_expense(self, expense_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/expenses/{expense_id}", api_key, json=await self._normalize_payload(payload, api_key))
-        return self._apply(data, api_key, include_all_fields, "expense")
+        return await self._put_preserving(f"{PREFIX}/expenses/{expense_id}", payload, api_key, include_all_fields, "expense")
 
     async def delete_expenses(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/expenses/delete", api_key, json={"ids": ids})
@@ -691,8 +1041,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "expense_category")
 
     async def update_expense_category(self, category_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/categories/{category_id}", api_key, json=payload)
-        return self._apply(data, api_key, include_all_fields, "expense_category")
+        return await self._put_preserving(f"{PREFIX}/categories/{category_id}", payload, api_key, include_all_fields, "expense_category")
 
     async def delete_expense_category_by_id(self, category_id: int, api_key: Optional[str] = None) -> Any:
         return await self.delete(f"{PREFIX}/categories/{category_id}", api_key)
@@ -715,8 +1064,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "payment")
 
     async def update_payment(self, payment_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/payments/{payment_id}", api_key, json=await self._normalize_payload(payload, api_key))
-        return self._apply(data, api_key, include_all_fields, "payment")
+        return await self._put_preserving(f"{PREFIX}/payments/{payment_id}", payload, api_key, include_all_fields, "payment")
 
     async def delete_payments(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/payments/delete", api_key, json={"ids": ids})
@@ -747,8 +1095,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "payment_method")
 
     async def update_payment_method(self, method_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/payment-methods/{method_id}", api_key, json=payload)
-        return self._apply(data, api_key, include_all_fields, "payment_method")
+        return await self._put_preserving(f"{PREFIX}/payment-methods/{method_id}", payload, api_key, include_all_fields, "payment_method")
 
     async def delete_payment_method_by_id(self, method_id: int, api_key: Optional[str] = None) -> Any:
         return await self.delete(f"{PREFIX}/payment-methods/{method_id}", api_key)
@@ -770,8 +1117,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "custom_field")
 
     async def update_custom_field(self, field_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/custom-fields/{field_id}", api_key, json=payload)
-        return self._apply(data, api_key, include_all_fields, "custom_field")
+        return await self._put_preserving(f"{PREFIX}/custom-fields/{field_id}", payload, api_key, include_all_fields, "custom_field")
 
     async def delete_custom_field_by_id(self, field_id: int, api_key: Optional[str] = None) -> Any:
         return await self.delete(f"{PREFIX}/custom-fields/{field_id}", api_key)
@@ -793,8 +1139,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "tax_type")
 
     async def update_tax_type(self, tax_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/tax-types/{tax_id}", api_key, json=payload)
-        return self._apply(data, api_key, include_all_fields, "tax_type")
+        return await self._put_preserving(f"{PREFIX}/tax-types/{tax_id}", payload, api_key, include_all_fields, "tax_type")
 
     async def delete_tax_type_by_id(self, tax_id: int, api_key: Optional[str] = None) -> Any:
         return await self.delete(f"{PREFIX}/tax-types/{tax_id}", api_key)
@@ -844,8 +1189,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "note")
 
     async def update_note(self, note_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/notes/{note_id}", api_key, json=payload)
-        return self._apply(data, api_key, include_all_fields, "note")
+        return await self._put_preserving(f"{PREFIX}/notes/{note_id}", payload, api_key, include_all_fields, "note")
 
     async def delete_note_by_id(self, note_id: int, api_key: Optional[str] = None) -> Any:
         return await self.delete(f"{PREFIX}/notes/{note_id}", api_key)
@@ -868,8 +1212,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "recurring_invoice")
 
     async def update_recurring_invoice(self, ri_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/recurring-invoices/{ri_id}", api_key, json=await self._normalize_payload(payload, api_key))
-        return self._apply(data, api_key, include_all_fields, "recurring_invoice")
+        return await self._put_preserving(f"{PREFIX}/recurring-invoices/{ri_id}", payload, api_key, include_all_fields, "recurring_invoice", ("total", "exchange_rate"))
 
     async def delete_recurring_invoices(self, ids: list[int], api_key: Optional[str] = None) -> Any:
         return await self.post(f"{PREFIX}/recurring-invoices/delete", api_key, json={"ids": ids})
@@ -891,8 +1234,7 @@ class InvoiceShelfClient:
         return self._apply(data, api_key, include_all_fields, "role")
 
     async def update_role(self, role_id: int, payload: dict[str, Any], api_key: Optional[str] = None, include_all_fields: bool = False) -> Any:
-        data = await self.put(f"{PREFIX}/roles/{role_id}", api_key, json=payload)
-        return self._apply(data, api_key, include_all_fields, "role")
+        return await self._put_preserving(f"{PREFIX}/roles/{role_id}", payload, api_key, include_all_fields, "role")
 
     async def delete_role_by_id(self, role_id: int, api_key: Optional[str] = None) -> Any:
         return await self.delete(f"{PREFIX}/roles/{role_id}", api_key)
