@@ -7,6 +7,7 @@ local-only fixtures).
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import os
@@ -23,6 +24,8 @@ from ..client import (
     _parse_iso_datetime,
     _validate_date_only,
     _validate_http_url,
+    reset_company_id,
+    set_company_id,
 )
 from .backend import InvoiceShelfAdapter, extract_objects
 from .expect import (
@@ -367,6 +370,312 @@ def check_cleanup_and_report() -> None:
     }, 0.0)
     assert call.items() == [{"id": 1}]
     assert find_record_id({"data": {"id": 9}}) == 9
+
+
+
+class _FakeUpdateClient(InvoiceShelfClient):
+    def __init__(self) -> None:
+        super().__init__(base_url="http://internal-api:8080")
+        self.raw_record = {
+            "id": 5,
+            "expense_date": "2026-01-02",
+            "expense_number": "EXP-1",
+            "expense_category_id": 3,
+            "payment_method_id": 4,
+            "amount": 12345,
+            "customer_id": 7,
+            "notes": "original note",
+            "currency_id": 14,
+            "exchange_rate": 1.5,
+        }
+        self.sent_body = None
+
+    async def get(self, path: str, api_key=None, **kwargs):
+        if path.endswith("/currencies"):
+            return {"data": [
+                {"id": 13, "code": "KES", "precision": 2},
+                {"id": 14, "code": "KWD", "precision": 3},
+            ]}
+        if path.endswith("/bootstrap"):
+            return {"current_company_currency": {"id": 13, "precision": 2}}
+        return {"data": dict(self.raw_record)}
+
+    async def put(self, path: str, api_key=None, **kwargs):
+        self.sent_body = kwargs.get("json")
+        return {"data": {"id": 5, **self.sent_body}}
+
+
+@selftest("partial_put_preservation_helper")
+def check_partial_put_helper() -> None:
+    async def run() -> None:
+        token = set_company_id(1)
+        try:
+            client = _FakeUpdateClient()
+            await client._put_preserving(
+                "/api/v1/expenses/5", {"notes": "updated note"},
+                "token", True, "expense",
+            )
+            body = client.sent_body or {}
+            assert body.get("notes") == "updated note"
+            assert body.get("amount") == 12345
+            assert isinstance(body.get("amount"), int)
+            assert body.get("currency_id") == 14
+            assert body.get("exchange_rate") == 1.5
+            assert body.get("expense_number") == "EXP-1"
+            assert body.get("customer_id") == 7
+            assert body.get("payment_method_id") == 4
+            assert body.get("expense_category_id") == 3
+            assert body.get("expense_date") == "2026-01-02"
+
+            client.sent_body = None
+            await client._put_preserving(
+                "/api/v1/expenses/5", {"amount": 7.777},
+                "token", True, "expense",
+            )
+            body = client.sent_body or {}
+            assert body.get("amount") == 7777
+            assert isinstance(body.get("amount"), int)
+            assert body.get("notes") == "original note"
+            assert body.get("expense_number") == "EXP-1"
+            assert body.get("customer_id") == 7
+            assert body.get("payment_method_id") == 4
+            assert body.get("currency_id") == 14
+            assert body.get("exchange_rate") == 1.5
+
+            client.sent_body = None
+            try:
+                await client._put_preserving(
+                    "/api/v1/expenses/5", {"currency_id": 13},
+                    "token", True, "expense",
+                )
+            except ValueError as exc:
+                assert "requires explicit amount and exchange_rate" in str(exc)
+            else:
+                raise AssertionError("currency change without amount/rate accepted")
+            assert client.sent_body is None
+
+            await client._put_preserving(
+                "/api/v1/expenses/5",
+                {"currency_id": 13, "amount": 12.34, "exchange_rate": "2"},
+                "token", True, "expense",
+            )
+            body = client.sent_body or {}
+            assert body.get("currency_id") == 13
+            assert body.get("amount") == 1234
+            assert isinstance(body.get("amount"), int)
+            assert body.get("exchange_rate") == "2"
+            assert body.get("notes") == "original note"
+            assert body.get("expense_number") == "EXP-1"
+        finally:
+            reset_company_id(token)
+
+    asyncio.run(run())
+
+
+class _GuardClient(InvoiceShelfClient):
+    def __init__(self, ids: list[int]) -> None:
+        super().__init__(base_url="http://internal-api:8080")
+        self.ids = ids
+        self.calls = 0
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def get(self, path: str, api_key=None, **kwargs):
+        self.calls += 1
+        self.started.set()
+        await self.release.wait()
+        return {"data": [{"id": item_id} for item_id in self.ids]}
+
+
+@selftest("membership_guard_concurrency_fail_closed")
+def check_membership_guard_concurrency() -> None:
+    async def run() -> None:
+        token = set_company_id(1)
+        try:
+            client = _GuardClient([1])
+            first = asyncio.create_task(
+                client._validate_company_access("tok", 999999999)
+            )
+            await client.started.wait()
+            second = asyncio.create_task(
+                client._validate_company_access("tok", 999999999)
+            )
+            await asyncio.sleep(0)
+            assert not second.done(), (
+                "concurrent caller returned before in-flight validation finished"
+            )
+            client.release.set()
+            results = await asyncio.gather(first, second, return_exceptions=True)
+            assert all(
+                isinstance(result, ValueError)
+                and "not accessible" in str(result)
+                for result in results
+            ), results
+            assert client.calls == 1, client.calls
+            try:
+                await client._validate_company_access("tok", 999999999)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("cached inaccessible company was allowed")
+            assert client.calls == 1
+
+            ok_client = _GuardClient([1, 2])
+            ok_first = asyncio.create_task(
+                ok_client._validate_company_access("tok", 2)
+            )
+            await ok_client.started.wait()
+            ok_second = asyncio.create_task(
+                ok_client._validate_company_access("tok", 2)
+            )
+            await asyncio.sleep(0)
+            assert not ok_second.done(), (
+                "concurrent caller bypassed pending membership validation"
+            )
+            ok_client.release.set()
+            ok_results = await asyncio.gather(
+                ok_first, ok_second, return_exceptions=True
+            )
+            assert ok_results == [None, None], ok_results
+            assert ok_client.calls == 1, ok_client.calls
+            await ok_client._validate_company_access("tok", 2)
+            assert ok_client.calls == 1
+        finally:
+            reset_company_id(token)
+
+    asyncio.run(run())
+
+
+class _BootstrapClient(InvoiceShelfClient):
+    def __init__(self) -> None:
+        super().__init__(base_url="http://internal-api:8080")
+        self.script: list[object] = []
+
+    async def get(self, path: str, api_key=None, **kwargs):
+        if path.endswith("/bootstrap"):
+            item = self.script.pop(0)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+        raise AssertionError(f"unexpected path {path}")
+
+
+@selftest("company_state_propagates_and_never_negative_caches")
+def check_company_state_errors() -> None:
+    async def run() -> None:
+        token = set_company_id(1)
+        try:
+            client = _BootstrapClient()
+            key = client._state_key("tok")
+            client.script = [
+                ValueError(
+                    "company_id 999999999 is not accessible for the authenticated user"
+                )
+            ]
+            try:
+                await client.resolve_company_currency_id("tok")
+            except ValueError as exc:
+                assert "not accessible" in str(exc)
+            else:
+                raise AssertionError("membership error was masked")
+            assert key not in client._bootstrap_cache
+            client.script = [RuntimeError("bootstrap unavailable")]
+            try:
+                await client._get_company_state("tok")
+            except RuntimeError as exc:
+                assert "unavailable" in str(exc)
+            else:
+                raise AssertionError("transient bootstrap error was swallowed")
+            assert key not in client._bootstrap_cache
+            client.script = [
+                {"current_company_currency": {"id": 14, "precision": 3}}
+            ]
+            state = await client._get_company_state("tok")
+            assert state == {"precision": 3, "currency_id": 14}, state
+            assert client._bootstrap_cache[key] == state
+            assert await client.resolve_company_currency_id("tok") == 14
+            assert client.script == []
+        finally:
+            reset_company_id(token)
+
+    asyncio.run(run())
+
+
+@selftest("derived_currency_rejection_and_customer_currency_change")
+def check_derived_currency_and_customer_change() -> None:
+    async def run() -> None:
+        token = set_company_id(1)
+        try:
+            base_raw = {
+                "id": 5, "notes": "orig", "currency_id": 13,
+                "exchange_rate": "1.5", "amount": 5000,
+                "payment_date": "2026-01-02", "payment_number": "PAY-1",
+                "customer_id": 7, "payment_method_id": 4, "total": 5000,
+                "invoice_number": "INV-1", "invoice_date": "2026-01-02",
+                "due_date": "2026-01-02", "estimate_number": "EST-1",
+                "estimate_date": "2026-01-02", "expiry_date": "2026-01-02",
+                "frequency": "0 0 1 * *", "status": "ACTIVE",
+                "limit_by": "COUNT", "limit_count": "2",
+                "starts_at": "2026-01-02 00:00:00",
+                "send_automatically": False, "discount": 0,
+                "discount_val": 0, "sub_total": 5000, "tax": 0,
+                "tax_included": False, "tax_per_item": False,
+                "discount_per_item": False, "items": [], "taxes": [],
+                "reference_number": "R1", "template_name": "invoice1",
+            }
+            cases = [
+                ("update_payment",
+                 {"currency_id": 14, "amount": 50.0, "exchange_rate": "2"}),
+                ("update_invoice",
+                 {"currency_id": 14, "total": 50.0, "exchange_rate": "2"}),
+                ("update_estimate",
+                 {"currency_id": 14, "total": 50.0, "exchange_rate": "2"}),
+                ("update_recurring_invoice",
+                 {"currency_id": 14, "total": 50.0, "exchange_rate": "2"}),
+            ]
+            for method, payload in cases:
+                client = _FakeUpdateClient()
+                client.raw_record = dict(base_raw)
+                try:
+                    await getattr(client, method)(5, payload, "token")
+                except ValueError as exc:
+                    assert "derived from the customer's currency" in str(exc), str(exc)
+                else:
+                    raise AssertionError(f"{method} accepted currency change")
+                assert client.sent_body is None, f"{method} sent PUT"
+
+            client = _FakeUpdateClient()
+            client.raw_record = dict(base_raw)
+            await client.update_payment(
+                5, {"currency_id": "13", "amount": 50.0, "notes": "eq"}, "token"
+            )
+            body = client.sent_body or {}
+            assert int(body.get("currency_id")) == 13 and body.get("amount") == 5000, body
+            assert body.get("notes") == "eq"
+
+            customer_raw = {
+                "id": 5, "name": "Cust", "email": "c@example.test",
+                "phone": "555", "company_name": "Co", "contact_name": "P",
+                "website": "https://x", "prefix": "C", "tax_id": "T",
+                "enable_portal": True, "currency_id": 1,
+                "estimate_prefix": "E", "payment_prefix": "P",
+                "invoice_prefix": "I",
+                "billing": {"name": "B", "city": "X"},
+                "shipping": {"name": "S", "zip": "1"},
+            }
+            customer_client = _FakeUpdateClient()
+            customer_client.raw_record = customer_raw
+            await customer_client.update_customer(5, {"currency_id": 14}, "token")
+            cbody = customer_client.sent_body or {}
+            assert cbody.get("currency_id") == 14, cbody
+            assert cbody.get("name") == "Cust" and cbody.get("email") == "c@example.test"
+            assert cbody.get("phone") == "555" and cbody.get("website") == "https://x"
+            assert cbody.get("billing", {}).get("name") == "B"
+            assert cbody.get("shipping", {}).get("zip") == "1"
+        finally:
+            reset_company_id(token)
+
+    asyncio.run(run())
 
 
 def main() -> int:

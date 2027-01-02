@@ -835,3 +835,429 @@ def recurring_invoices_lifecycle(sc: Scenario) -> None:
             "delete_recurring_invoices_by_id", {"id": rid})
     sc.expect_error("deleted recurring get errors",
                     "get_recurring_invoice_by_id", {"id": rid})
+
+
+PARTIAL_UPDATE_TOOLS = [
+    "create_customer", "update_customer", "update_expense", "get_expense_by_id",
+    "delete_expenses_by_id", "update_payment", "get_payment_by_id",
+    "delete_payments_by_id", "create_expense", "create_payment",
+    "create_invoice", "update_invoice", "get_invoice_by_id",
+    "delete_invoices_by_id", "create_estimate", "update_estimate",
+    "get_estimate_by_id", "delete_estimates_by_id",
+    "create_recurring_invoice", "update_recurring_invoice",
+    "get_recurring_invoice_by_id", "delete_recurring_invoices_by_id",
+    "create_expense_category", "delete_expense_category_by_id",
+    "create_tax_type", "delete_tax_type_by_id", "create_payment_method",
+    "delete_payment_method_by_id",
+]
+
+
+@scenario("crud", "partial_update_preservation", tools=PARTIAL_UPDATE_TOOLS)
+def partial_update_preservation(sc: Scenario) -> None:
+    adapter = sc.run.adapter
+    foreign_currency = getattr(adapter, "foreign_currency_id", None)
+    if foreign_currency is None:
+        sc._record("foreign currency available for partial updates", "",
+                   "FAIL", "no non-default currency available on stack")
+        return
+    foreign_currency = int(foreign_currency)
+    precision = int(
+        getattr(adapter, "foreign_currency_precision", None)
+        or (getattr(adapter, "currencies", {}) or {}).get(foreign_currency, {}).get("precision", 2)
+        or 2
+    )
+    primary_currency = int(adapter.company_currency_id or bootstrap_currency(sc))
+    primary_precision = int(
+        getattr(adapter, "company_currency_precision", None)
+        or (getattr(adapter, "currencies", {}) or {}).get(primary_currency, {}).get("precision", 2)
+        or 2
+    )
+    primary_id = str(adapter.own_company_id or current_company_id(sc))
+
+    def _raw(path: str) -> dict[str, Any]:
+        data = adapter._request(
+            "GET", path, headers={"company": primary_id}
+        )
+        return data.get("data", data) if isinstance(data, dict) else {}
+
+    def _dec(value: float) -> float:
+        return round(value, precision)
+
+    def _minor(value: float) -> int:
+        return int(round(value * (10 ** precision)))
+
+    foreign_customer = make_customer(
+        sc, "partial-foreign-customer", currency_id=str(foreign_currency)
+    )
+    # Customer currency change is honored by the backend and needs no
+    # amount/exchange_rate; other customer fields must be preserved.
+    currency_customer_src = sc.call("create customer for currency change",
+                                    "create_customer", {
+        "name": sc.fixture("partial-currency-customer"),
+        "email": email_fixture(sc, "partial-currency-customer"),
+        "currency_id": str(primary_currency),
+        "phone": "555-0100",
+        "company_name": "Currency Co",
+        "contact_name": "Currency Contact",
+        "website": "https://currency.example.test",
+        "prefix": "CUR",
+        "tax_id": "TAX-CUR",
+        "enable_portal": True,
+    })
+    currency_customer = record_of(currency_customer_src).get("id")
+    sc.own("customers", currency_customer)
+    sc.cleanup("delete_customers_by_id", {"id": currency_customer})
+    sc.call("update customer currency change", "update_customer", {
+        "id": currency_customer, "currency_id": str(foreign_currency),
+    })
+    cust_after = sc.call("get customer after currency change",
+                         "get_customer_by_id",
+                         {"id": currency_customer, "include_all_fields": True})
+    cust_raw = _raw(f"/api/v1/customers/{currency_customer}")
+    sc.require("customer currency change honored and other fields preserved",
+               int(cust_raw.get("currency_id")) == foreign_currency
+               and int(cust_after.data.get("currency_id")) == foreign_currency
+               and cust_after.data.get("phone") == "555-0100"
+               and cust_after.data.get("company_name") == "Currency Co"
+               and cust_after.data.get("contact_name") == "Currency Contact"
+               and cust_after.data.get("website") == "https://currency.example.test"
+               and cust_after.data.get("prefix") == "CUR"
+               and cust_after.data.get("tax_id") == "TAX-CUR"
+               and bool(cust_after.data.get("enable_portal")),
+               f"display={cust_after.data!r} raw={cust_raw!r}")
+    category_id = make_category(sc, "partial-category")
+    tax_id = make_tax_type(sc, "partial-tax")
+    pm_id = make_payment_method(sc, "partial-pm")
+
+    # Expense: notes-only and amount-only preserve every omitted editable field
+    # and exact raw minor units; currency change requires amount + rate.
+    expense_number = sc.fixture("partial-expense")[:60]
+    expense_amount = _dec(12.3456789)
+    expense_src = sc.call("create foreign-currency expense", "create_expense", {
+        "expense_date": today_date(),
+        "expense_category_id": category_id,
+        "amount": expense_amount,
+        "currency_id": foreign_currency,
+        "exchange_rate": "1.5",
+        "expense_number": expense_number,
+        "payment_method_id": str(pm_id),
+        "customer_id": str(foreign_customer),
+        "notes": "partial-expense-notes",
+    })
+    expense_id = record_of(expense_src).get("id")
+    sc.own("expenses", expense_id)
+    sc.cleanup("delete_expenses_by_id", {"id": expense_id})
+    sc.call("expense notes-only partial update", "update_expense", {
+        "id": expense_id, "notes": "partial-expense-notes-updated",
+    })
+    after = sc.call("get expense after notes-only update", "get_expense_by_id",
+                    {"id": expense_id, "include_all_fields": True})
+    raw_after = _raw(f"/api/v1/expenses/{expense_id}")
+    sc.require("expense notes-only preserves currency/rate/amount/optional fields",
+               after.data.get("notes") == "partial-expense-notes-updated"
+               and int(after.data.get("currency_id")) == foreign_currency
+               and abs(float(after.data.get("exchange_rate")) - 1.5) < 1e-9
+               and abs(float(after.data.get("amount")) - expense_amount) < 1e-9
+               and after.data.get("expense_number") == expense_number
+               and str(after.data.get("payment_method_id")) == str(pm_id)
+               and str(after.data.get("customer_id")) == str(foreign_customer)
+               and int(raw_after.get("amount")) == _minor(expense_amount)
+               and int(raw_after.get("currency_id")) == foreign_currency
+               and abs(float(raw_after.get("exchange_rate")) - 1.5) < 1e-9
+               and raw_after.get("expense_number") == expense_number
+               and str(raw_after.get("customer_id")) == str(foreign_customer)
+               and str(raw_after.get("payment_method_id")) == str(pm_id),
+               f"display={after.data!r} raw={raw_after!r}")
+    expense_amount2 = _dec(7.7777777)
+    sc.call("expense amount-only partial update", "update_expense", {
+        "id": expense_id, "amount": expense_amount2,
+    })
+    after2 = sc.call("get expense after amount-only update", "get_expense_by_id",
+                     {"id": expense_id, "include_all_fields": True})
+    raw_after2 = _raw(f"/api/v1/expenses/{expense_id}")
+    sc.require("expense amount-only preserves notes/optional and exact raw minor units",
+               after2.data.get("notes") == "partial-expense-notes-updated"
+               and abs(float(after2.data.get("amount")) - expense_amount2) < 1e-9
+               and after2.data.get("expense_number") == expense_number
+               and str(after2.data.get("payment_method_id")) == str(pm_id)
+               and str(after2.data.get("customer_id")) == str(foreign_customer)
+               and int(raw_after2.get("amount")) == _minor(expense_amount2),
+               f"display={after2.data!r} raw={raw_after2!r}")
+    sc.expect_error("expense currency change without amount/rate refused",
+                    "update_expense",
+                    {"id": expense_id, "currency_id": int(primary_currency)},
+                    contains=("requires explicit amount and exchange_rate",))
+    raw_guard = _raw(f"/api/v1/expenses/{expense_id}")
+    sc.require("expense currency-change guard sent zero PUT calls",
+               int(raw_guard.get("currency_id")) == foreign_currency
+               and int(raw_guard.get("amount")) == _minor(expense_amount2)
+               and raw_guard.get("notes") == "partial-expense-notes-updated",
+               f"raw={raw_guard!r}")
+    expense_new_amount = round(100.1234, primary_precision)
+    sc.call("expense currency change to primary succeeds", "update_expense", {
+        "id": expense_id,
+        "currency_id": int(primary_currency),
+        "amount": expense_new_amount,
+        "exchange_rate": "2",
+    })
+    exp_changed = sc.call("get expense after currency change",
+                          "get_expense_by_id",
+                          {"id": expense_id, "include_all_fields": True})
+    raw_changed = _raw(f"/api/v1/expenses/{expense_id}")
+    sc.require("expense currency change honored and converts with new precision",
+               int(raw_changed.get("currency_id")) == int(primary_currency)
+               and int(raw_changed.get("amount")) == int(round(expense_new_amount * 10 ** primary_precision))
+               and abs(float(exp_changed.data.get("amount")) - expense_new_amount) < 1e-6
+               and raw_changed.get("notes") == "partial-expense-notes-updated"
+               and raw_changed.get("expense_number") == expense_number
+               and str(raw_changed.get("customer_id")) == str(foreign_customer)
+               and str(raw_changed.get("payment_method_id")) == str(pm_id),
+               f"display={exp_changed.data!r} raw={raw_changed!r}")
+
+    # Payment: foreign-currency customer; notes-only/amount-only preserve fields
+    # and currency-change guard requires amount + rate.
+    payment_number = sc.fixture("partial-payment")[:60]
+    payment_amount = _dec(5.1234567)
+    payment_src = sc.call("create foreign-currency payment", "create_payment", {
+        "payment_date": today_date(),
+        "customer_id": foreign_customer,
+        "amount": payment_amount,
+        "payment_number": payment_number,
+        "currency_id": str(foreign_currency),
+        "exchange_rate": "1.5",
+        "payment_method_id": str(pm_id),
+        "notes": "partial-payment-notes",
+    })
+    payment_id = record_of(payment_src).get("id")
+    sc.own("payments", payment_id)
+    sc.cleanup("delete_payments_by_id", {"id": payment_id})
+    sc.call("payment notes-only partial update", "update_payment", {
+        "id": payment_id, "notes": "partial-payment-notes-updated",
+    })
+    pay_after = sc.call("get payment after notes-only update", "get_payment_by_id",
+                        {"id": payment_id, "include_all_fields": True})
+    pay_raw = _raw(f"/api/v1/payments/{payment_id}")
+    sc.require("payment notes-only preserves currency/rate/amount/optional fields",
+               pay_after.data.get("notes") == "partial-payment-notes-updated"
+               and int(pay_after.data.get("currency_id")) == foreign_currency
+               and abs(float(pay_after.data.get("exchange_rate")) - 1.5) < 1e-9
+               and abs(float(pay_after.data.get("amount")) - payment_amount) < 1e-9
+               and str(pay_after.data.get("payment_method_id")) == str(pm_id)
+               and str(pay_after.data.get("customer_id")) == str(foreign_customer)
+               and int(pay_raw.get("amount")) == _minor(payment_amount)
+               and int(pay_raw.get("currency_id")) == foreign_currency
+               and abs(float(pay_raw.get("exchange_rate")) - 1.5) < 1e-9
+               and pay_raw.get("payment_number") == payment_number
+               and str(pay_raw.get("payment_method_id")) == str(pm_id),
+               f"display={pay_after.data!r} raw={pay_raw!r}")
+    payment_amount2 = _dec(8.7654321)
+    sc.call("payment amount-only partial update", "update_payment", {
+        "id": payment_id, "amount": payment_amount2,
+    })
+    pay_after2 = sc.call("get payment after amount-only update", "get_payment_by_id",
+                         {"id": payment_id, "include_all_fields": True})
+    pay_raw2 = _raw(f"/api/v1/payments/{payment_id}")
+    sc.require("payment amount-only preserves notes/optional and raw minor units",
+               pay_after2.data.get("notes") == "partial-payment-notes-updated"
+               and abs(float(pay_after2.data.get("amount")) - payment_amount2) < 1e-9
+               and str(pay_after2.data.get("payment_method_id")) == str(pm_id)
+               and int(pay_raw2.get("amount")) == _minor(payment_amount2),
+               f"display={pay_after2.data!r} raw={pay_raw2!r}")
+    payment_amount3 = _dec(6.5432109)
+    sc.call("payment equal-currency edit allowed", "update_payment", {
+        "id": payment_id, "currency_id": str(foreign_currency),
+        "amount": payment_amount3, "notes": "partial-payment-notes-equal",
+    })
+    pay_eq = _raw(f"/api/v1/payments/{payment_id}")
+    sc.require("payment explicit same-currency edit preserves precision",
+               int(pay_eq.get("currency_id")) == foreign_currency
+               and int(pay_eq.get("amount")) == _minor(payment_amount3)
+               and abs(float(pay_eq.get("exchange_rate")) - 1.5) < 1e-9
+               and pay_eq.get("notes") == "partial-payment-notes-equal",
+               f"raw={pay_eq!r}")
+    sc.expect_error("payment explicit currency change refused (derived currency)",
+                    "update_payment",
+                    {"id": payment_id, "currency_id": str(primary_currency),
+                     "amount": 50.0, "exchange_rate": "2"},
+                    contains=("derived from the customer's currency",
+                              "customer's currency"))
+    sc.expect_error("payment currency change without amount/rate refused (derived currency)",
+                    "update_payment",
+                    {"id": payment_id, "currency_id": str(primary_currency)},
+                    contains=("derived from the customer's currency",
+                              "customer's currency"))
+    pay_guard = _raw(f"/api/v1/payments/{payment_id}")
+    sc.require("payment currency-change rejection sent zero PUT calls and kept record unchanged",
+               int(pay_guard.get("currency_id")) == foreign_currency
+               and int(pay_guard.get("amount")) == _minor(payment_amount3)
+               and abs(float(pay_guard.get("exchange_rate")) - 1.5) < 1e-9
+               and pay_guard.get("notes") == "partial-payment-notes-equal",
+               f"raw={pay_guard!r}")
+
+    # Helper to verify preserved document fields after notes-only updates for
+    # invoice/estimate/recurring.
+    def _assert_doc_preserved(kind: str, doc_id: Any, raw_path: str,
+                              currency_key: str = "currency_id") -> None:
+        full = sc.call(f"get {kind} after notes-only update",
+                       f"get_{kind}_by_id",
+                       {"id": doc_id, "include_all_fields": True})
+        raw = _raw(raw_path)
+        currency_ok = (
+            int(raw.get(currency_key) or (raw.get("currency") or {}).get("id") or 0)
+            == foreign_currency
+        )
+        sc.require(
+            f"{kind} notes-only preserves currency/rate/items/taxes",
+            full.data.get("notes") == f"partial-{kind}-notes-updated"
+            and currency_ok
+            and abs(float(raw.get("exchange_rate")) - 1.5) < 1e-9
+            and bool(raw.get("items"))
+            and int(raw["items"][0].get("price")) == _minor(item_price)
+            and (
+                not raw.get("taxes")
+                or int(raw["taxes"][0].get("amount")) == _minor(tax_amount)
+            ),
+            f"display={full.data!r} raw={raw!r}",
+        )
+
+    tax_amount = _dec(1.2345678)
+    # Invoice foreign currency.
+    item_price = _dec(10.1234567)
+    invoice_number = sc.fixture("partial-invoice")[:60]
+    inv_src = sc.call("create foreign-currency invoice", "create_invoice", {
+        "customer_id": foreign_customer,
+        "invoice_number": invoice_number,
+        "invoice_date": now_datetime(),
+        "due_date": today_date(),
+        "template_name": "invoice1",
+        "items": [{"name": sc.fixture("partial-inv-line"), "quantity": 2,
+                   "price": item_price, "description": "partial line"}],
+        "taxes": [{"tax_type_id": tax_id, "name": "Partial VAT",
+                   "percent": 10.0, "amount": tax_amount}],
+        "exchange_rate": "1.5",
+        "currency_id": str(foreign_currency),
+        "notes": "partial-invoice-notes",
+        "discount": 0, "discount_val": 0,
+    })
+    invoice_id = record_of(inv_src).get("id")
+    sc.own("invoices", invoice_id)
+    sc.cleanup("delete_invoices_by_id", {"id": invoice_id})
+    sc.call("invoice notes-only partial update", "update_invoice", {
+        "id": invoice_id, "notes": "partial-invoice-notes-updated",
+    })
+    _assert_doc_preserved("invoice", invoice_id, f"/api/v1/invoices/{invoice_id}")
+    inv_before = _raw(f"/api/v1/invoices/{invoice_id}")
+    sc.expect_error("invoice explicit currency change refused (derived currency)",
+                    "update_invoice",
+                    {"id": invoice_id, "currency_id": str(primary_currency),
+                     "total": 50.0, "exchange_rate": "2"},
+                    contains=("derived from the customer's currency",
+                              "customer's currency"))
+    sc.expect_error("invoice currency change without total/rate refused (derived currency)",
+                    "update_invoice",
+                    {"id": invoice_id, "currency_id": str(primary_currency)},
+                    contains=("derived from the customer's currency",
+                              "customer's currency"))
+    inv_guard = _raw(f"/api/v1/invoices/{invoice_id}")
+    sc.require("invoice currency-change rejection sent zero PUT calls and kept record unchanged",
+               int(inv_guard.get("currency_id")) == foreign_currency
+               and abs(float(inv_guard.get("exchange_rate")) - 1.5) < 1e-9
+               and inv_guard.get("notes") == "partial-invoice-notes-updated"
+               and inv_guard.get("total") == inv_before.get("total")
+               and inv_guard.get("exchange_rate") == inv_before.get("exchange_rate"),
+               f"before={inv_before!r} raw={inv_guard!r}")
+
+    # Estimate foreign currency.
+    item_price = _dec(3.1256789)
+    estimate_number = sc.fixture("partial-estimate")[:60]
+    est_src = sc.call("create foreign-currency estimate", "create_estimate", {
+        "customer_id": foreign_customer,
+        "estimate_number": estimate_number,
+        "estimate_date": today_date(),
+        "expiry_date": today_date(),
+        "template_name": "estimate1",
+        "items": [{"name": sc.fixture("partial-est-line"), "quantity": 2,
+                   "price": item_price, "description": "partial line"}],
+        "taxes": [{"tax_type_id": tax_id, "name": "Partial VAT",
+                   "percent": 10.0, "amount": tax_amount}],
+        "exchange_rate": "1.5",
+        "currency_id": str(foreign_currency),
+        "notes": "partial-estimate-notes",
+        "discount": 0, "discount_val": 0,
+    })
+    estimate_id = record_of(est_src).get("id")
+    sc.own("estimates", estimate_id)
+    sc.cleanup("delete_estimates_by_id", {"id": estimate_id})
+    sc.call("estimate notes-only partial update", "update_estimate", {
+        "id": estimate_id, "notes": "partial-estimate-notes-updated",
+    })
+    _assert_doc_preserved("estimate", estimate_id, f"/api/v1/estimates/{estimate_id}")
+    est_before = _raw(f"/api/v1/estimates/{estimate_id}")
+    sc.expect_error("estimate explicit currency change refused (derived currency)",
+                    "update_estimate",
+                    {"id": estimate_id, "currency_id": str(primary_currency),
+                     "total": 50.0, "exchange_rate": "2"},
+                    contains=("derived from the customer's currency",
+                              "customer's currency"))
+    sc.expect_error("estimate currency change without total/rate refused (derived currency)",
+                    "update_estimate",
+                    {"id": estimate_id, "currency_id": str(primary_currency)},
+                    contains=("derived from the customer's currency",
+                              "customer's currency"))
+    est_guard = _raw(f"/api/v1/estimates/{estimate_id}")
+    sc.require("estimate currency-change rejection sent zero PUT calls and kept record unchanged",
+               int(est_guard.get("currency_id")) == foreign_currency
+               and abs(float(est_guard.get("exchange_rate")) - 1.5) < 1e-9
+               and est_guard.get("notes") == "partial-estimate-notes-updated"
+               and est_guard.get("total") == est_before.get("total")
+               and est_guard.get("exchange_rate") == est_before.get("exchange_rate"),
+               f"before={est_before!r} raw={est_guard!r}")
+
+    # Recurring invoice foreign currency.
+    item_price = _dec(4.5678912)
+    ri_src = sc.call("create foreign-currency recurring", "create_recurring_invoice", {
+        "customer_id": foreign_customer,
+        "starts_at": now_datetime(),
+        "frequency": "0 0 1 * *",
+        "status": "ACTIVE",
+        "limit_by": "COUNT",
+        "limit_count": "2",
+        "send_automatically": False,
+        "items": [{"name": sc.fixture("partial-rec-line"), "quantity": 2,
+                   "price": item_price, "description": "partial line"}],
+        "taxes": [{"tax_type_id": tax_id, "name": "Partial VAT",
+                   "percent": 10.0, "amount": tax_amount}],
+        "exchange_rate": "1.5",
+        "currency_id": str(foreign_currency),
+        "notes": "partial-recurring_invoice-notes",
+        "discount": 0, "discount_val": 0,
+    })
+    ri_id = record_of(ri_src).get("id")
+    sc.own("recurring_invoices", ri_id)
+    sc.cleanup("delete_recurring_invoices_by_id", {"id": ri_id})
+    sc.call("recurring notes-only partial update", "update_recurring_invoice", {
+        "id": ri_id, "notes": "partial-recurring_invoice-notes-updated",
+    })
+    _assert_doc_preserved(
+        "recurring_invoice", ri_id, f"/api/v1/recurring-invoices/{ri_id}"
+    )
+    ri_before = _raw(f"/api/v1/recurring-invoices/{ri_id}")
+    sc.expect_error("recurring explicit currency change refused (derived currency)",
+                    "update_recurring_invoice",
+                    {"id": ri_id, "currency_id": str(primary_currency),
+                     "total": 50.0, "exchange_rate": "2"},
+                    contains=("derived from the customer's currency",
+                              "customer's currency"))
+    sc.expect_error("recurring currency change without total/rate refused (derived currency)",
+                    "update_recurring_invoice",
+                    {"id": ri_id, "currency_id": str(primary_currency)},
+                    contains=("derived from the customer's currency",
+                              "customer's currency"))
+    ri_guard = _raw(f"/api/v1/recurring-invoices/{ri_id}")
+    sc.require("recurring currency-change rejection sent zero PUT calls and kept record unchanged",
+               int((ri_guard.get("currency") or {}).get("id") or ri_guard.get("currency_id") or 0) == foreign_currency
+               and abs(float(ri_guard.get("exchange_rate")) - 1.5) < 1e-9
+               and ri_guard.get("notes") == "partial-recurring_invoice-notes-updated"
+               and ri_guard.get("total") == ri_before.get("total")
+               and ri_guard.get("exchange_rate") == ri_before.get("exchange_rate"),
+               f"before={ri_before!r} raw={ri_guard!r}")
